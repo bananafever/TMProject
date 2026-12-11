@@ -6,7 +6,7 @@
   맥은 키체인 「TMProject Naver」 항목(JSON, `security` 명령으로 읽고 쓴다 — 맥에는 DPAPI 가 없다, 10-29).
   `python naver_cal.py --setup` 으로 저장하고, 접속해서 캘린더 이름 목록을 보여 준다.
 - 중복: UID 를 (캘린더·제목·날짜)로 정해 `{캘린더}/{UID}.ics` 에 PUT 한다. 이미 있으면 건너뛴다.
-- 옮기기(기한 연장): 새 날짜로 만들고 옛 날짜의 UID 를 DELETE.
+- 옮기기: 일정을 지우지 않는다 — 날짜는 같은 주소에 PUT + If-Match 로 고치고, 캘린더는 MOVE 한다.
 - 표준 라이브러리만 쓴다(kipris.py 와 같이 urllib).
 """
 
@@ -162,6 +162,71 @@ def ics_description(ics: str) -> str:
     return ""
 
 
+def _unfold(ics: str) -> str:
+    return re.sub(r"\r?\n[ \t]", "", ics or "")
+
+
+def _vevent_lines(ics: str):
+    in_alarm = False
+    for line in _unfold(ics).splitlines():
+        if line == "BEGIN:VALARM":
+            in_alarm = True
+        elif line == "END:VALARM":
+            in_alarm = False
+        elif not in_alarm:
+            yield line
+
+
+def ics_summary(ics: str) -> str:
+    """일정 iCalendar 의 (VEVENT) SUMMARY. 없으면 ""."""
+    for line in _vevent_lines(ics):
+        if re.match(r"SUMMARY[;:]", line):
+            value = line.split(":", 1)[1] if ":" in line else ""
+            return re.sub(r"\\([\\;,nN])", lambda m: "\n" if m.group(1) in "nN" else m.group(1), value)
+    return ""
+
+
+def ics_start(ics: str) -> Optional[date]:
+    """종일 일정의 DTSTART 날짜. 종일이 아니거나 없으면 None."""
+    for line in _vevent_lines(ics):
+        m = re.match(r"DTSTART[^:]*:(\d{8})$", line)
+        if m:
+            return datetime.strptime(m.group(1), "%Y%m%d").date()
+    return None
+
+
+def shift_ics_date(ics: str, new_day: date) -> str:
+    """종일 일정의 DTSTART·DTEND 만 새 날짜로(길이는 그대로) — 그 밖의 줄(제목·설명·알림·RRULE·EXDATE …)은 한 글자도 건드리지 않는다.
+    줄 접기(RFC 5545)로 접힌 DTSTART·DTEND 도 풀어 고친 뒤 다시 접는다. 종일(VALUE=DATE)이 아니면 NaverError."""
+    start = ics_start(ics)
+    if start is None:
+        raise NaverError("종일 일정이 아니어서 날짜를 고치지 않습니다.")
+    delta = new_day - start
+    out, alarm = [], False
+    lines = re.findall(r"[^\n]*\n|[^\n]+", ics)
+    i = 0
+    while i < len(lines):
+        block = [lines[i]]
+        i += 1
+        while i < len(lines) and lines[i][:1] in (" ", "\t"):        # 접힌 이어진 줄
+            block.append(lines[i])
+            i += 1
+        raw = "".join(block)
+        logical = re.sub(r"\r?\n[ \t]", "", raw).rstrip("\r\n")
+        eol = raw[len(raw.rstrip("\r\n")):]
+        if logical == "BEGIN:VALARM":
+            alarm = True
+        elif logical == "END:VALARM":
+            alarm = False
+        m = None if alarm else re.match(r"(DTSTART|DTEND)([^:]*):(\d{8})$", logical)
+        if m:
+            day = datetime.strptime(m.group(3), "%Y%m%d").date() + delta
+            out.append(_fold(f"{m.group(1)}{m.group(2)}:{day:%Y%m%d}") + eol)
+        else:
+            out.append(raw)
+    return "".join(out)
+
+
 # ── CalDAV ───────────────────────────────────────────────────────────
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -300,29 +365,74 @@ class Session:
         return True
 
     # 옮기기 (기한 확인) ───────────────────────────────
-    def delete_all_day(self, calendar_name: str, subject: str, day: date) -> bool:
-        """이 앱이 (캘린더·제목·날짜)로 등록한 일정을 지운다. 지웠으면 True, 없었으면 False."""
-        status, _final, _text = self._request("DELETE", self._event_url(calendar_name, make_uid(calendar_name, subject, day)))
-        return status != 404
 
-    def move_all_day(self, calendar_name: str, subject: str, old_day: date, new_day: date,
-                     body: Optional[str] = None) -> Tuple[bool, bool]:
-        """일정을 다른 날로 옮긴다 — 새 날짜로 먼저 만들고(실패하면 옛 일정은 그대로) 옛 UID 를 DELETE.
+    # 옮기기 — 일정을 지우지 않는다: 같은 주소에서 날짜만 고치거나(PUT + If-Match) 캘린더 사이를 MOVE 한다 ─────────
+    def url_for(self, calendar_name: str, name: str) -> str:
+        """캘린더 안의 일정 파일 주소 — `name` 은 파일명(`{UID}.ics`, 일정을 처음 만들 때 정해져 날짜를 고쳐도 그대로)."""
+        url = self.calendars().get(calendar_name)
+        if not url:
+            raise NaverError(f"네이버 캘린더 「{calendar_name}」 가 없습니다.")
+        return url + name
 
-        body=None 이면 옛 일정의 설명칸을 그대로 옮긴다. 반환값: (새 일정을 만들었나, 옛 일정을 지웠나).
+    def name_for(self, calendar_name: str, subject: str, day: date) -> str:
+        """이 앱이 (캘린더·제목·날짜)로 등록한 일정의 파일명."""
+        return urllib.parse.quote(make_uid(calendar_name, subject, day), safe="") + ".ics"
+
+    def read(self, url: str) -> Optional[str]:
+        """일정 본문(iCalendar). 없으면 None."""
+        status, _final, text = self._request("GET", url)
+        return None if status == 404 else text
+
+    def etag(self, url: str) -> Optional[str]:
+        """PROPFIND getetag — GET 응답에는 ETag 헤더가 없다. 일정이 없으면 None."""
+        body = ('<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/></d:prop></d:propfind>')
+        status, _final, text = self._request("PROPFIND", url, body, {"Depth": "0", "Content-Type": "application/xml; charset=utf-8"})
+        if status == 404:
+            return None
+        if status != 207:
+            raise NaverError(f"네이버 캘린더 getetag 가 {status} 로 답했습니다.")
+        el = _parse_multistatus(text).find(".//d:getetag", _NS)
+        return (el.text or "").strip() or None if el is not None else None
+
+    def set_date_in_place(self, url: str, new_day: date, etag: str, text: Optional[str] = None) -> str:
+        """종일 일정의 날짜(DTSTART·DTEND)만 고쳐 같은 주소에 PUT + `If-Match: etag`. 「ok」 · 그 사이 바뀌었으면(412) 「changed」(쓰지 않음)."""
+        if not etag:
+            raise NaverError("ETag 가 없어 일정을 고치지 않습니다.")
+        current = self.read(url)                 # ETag 는 초 단위라 같은 초의 편집은 못 잡는다 — 쓰기 직전에 본문을 다시 읽어 비교한다
+        if current is None:
+            raise NaverError("일정이 없어졌습니다.")
+        if text is not None and current != text:
+            return "changed"
+        status, _final, _t = self._request("PUT", url, shift_ics_date(current, new_day), {
+            "Content-Type": "text/calendar; charset=utf-8", "If-Match": etag})
+        if status == 412:
+            return "changed"
+        if status == 404:
+            raise NaverError("일정이 없어졌습니다 (HTTP 404).")
+        return "ok"
+
+    def move_event(self, src_url: str, dst_calendar: str, expect_text: Optional[str] = None) -> str:
+        """다른 캘린더로 MOVE(같은 파일명). 대상에 이미 있으면(사전 GET 200 · 412) 「exists」 — 덮어쓰지 않는다. 옮겼으면 「ok」.
+
+        실서버는 MOVE 의 `Overwrite: F`·`If-Match`·`If-None-Match` 를 **무시**한다(시험 12-11: 대상을 덮어쓰고 201) — 보호는 MOVE 직전의 GET 뿐이다:
+        대상이 비어 있는지 확인한 뒤 원본을 다시 읽어 `expect_text`(앞서 읽은 본문)와 다르면 「changed」(사이에 편집됨).
         """
-        if old_day == new_day:
-            return False, False
-        old_url = self._event_url(calendar_name, make_uid(calendar_name, subject, old_day))
-        status, _final, text = self._request("GET", old_url)
-        if body is None:
-            body = ics_description(text) if status != 404 else ""
-        added = self.add_all_day(calendar_name, subject, new_day, body)
-        deleted = False
+        dst_url = self.url_for(dst_calendar, src_url.rsplit("/", 1)[-1])
+        status, _final, _t = self._request("GET", dst_url)
         if status != 404:
-            status, _final, _text = self._request("DELETE", old_url)
-            deleted = status != 404
-        return added, deleted
+            return "exists"
+        if expect_text is not None:
+            now = self.read(src_url)
+            if now is None:
+                raise NaverError("옮길 일정이 없어졌습니다.")
+            if now != expect_text:
+                return "changed"
+        status, _final, _t = self._request("MOVE", src_url, "", {"Destination": dst_url, "Overwrite": "F"})
+        if status == 412:
+            return "exists"
+        if status == 404:
+            raise NaverError("옮길 일정이 없어졌습니다 (HTTP 404).")
+        return "ok"
 
 
 # ── 설정 도우미 ──────────────────────────────────────────────────────

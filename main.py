@@ -138,7 +138,7 @@ DEFAULT_CONFIG = {
     "target_path": r"C:/Dropbox/4_Archives/01_Work/02_Review",
     "prenotice_assignee": "신용석",  # 예고 메일 표에서 읽을 담당자
     # 위임 메일 일정을 등록할 네이버 캘린더 이름 (계정: python naver_cal.py --setup)
-    "naver_calendars": {"Mail": "Mail", "No_Instructions": "No_Instructions"},
+    "naver_calendars": {"Mail": "Mail", "No_Instructions": "No_Instructions", "Response": "Response", "Complete": "Complete"},
     # 일정 제목 끝에 붙일 출원인 약칭 (예고 메일의 국문 명칭 → 약칭). 없으면 자동으로 줄인다.
     "applicant_abbr": {},
     # 이 담당자 앞으로 온 위임 메일만 네이버 캘린더에 등록한다
@@ -1590,17 +1590,21 @@ def action_subjects(ref, stage):
     return list(dict.fromkeys(subjects))
 
 
-def action_mover():
-    """연장이 확인된 차수의 대응기한 일정(네이버 No_Instructions)을 옮기는 함수 (한 번 도는 동안 접속 하나)."""
-    session = naver_cal.Session()
-    calendar_name = (config.get("naver_calendars") or {}).get("No_Instructions", "")
+def calendar_names():
+    """논리 이름(No_Instructions·Response·Complete) → 네이버 캘린더 이름 — settings.json naver_calendars 에 없으면 같은 이름."""
+    configured = config.get("naver_calendars") or {}
+    return {key: configured.get(key) or key for key in deadline_watch.CALENDARS}
 
-    def move(row, old_days, new_day):
-        if not calendar_name:
-            raise naver_cal.NaverError("settings.json 의 naver_calendars 에 「No_Instructions」 캘린더 이름이 없습니다.")
-        return deadline_watch.move_action_event(session, calendar_name, action_subjects(row["ref"], row.get("stage")),
-                                                old_days, new_day)
-    return move
+
+def action_syncer():
+    """대응기한 일정을 할 일 상태에 맞는 네이버 캘린더·날짜로 맞추는 함수 — 일정을 새로 만들지도 지우지도 않는다(제자리 날짜 수정·MOVE) (한 번 도는 동안 접속 하나)."""
+    session = naver_cal.Session()
+    names = calendar_names()
+
+    def sync(row, olds, want, others=(), rec=None, closed=()):
+        return deadline_watch.align_action_event(session, names, action_subjects(row["ref"], row.get("stage")),
+                                                 olds, want, others, rec, closed)
+    return sync
 
 
 def deadline_times():
@@ -1673,7 +1677,7 @@ class DeadlineRunner(qtc.QObject):
         super().__init__(parent)
         self.dialog = DeadlineAlertDialog(parent)
         self.watcher = deadline_watch.Watcher(DEADLINE_STATE_FILE, lambda: config.get("deadline_times"),
-                                              mover_factory=action_mover)
+                                              sync_factory=action_syncer)
         self._busy = threading.Lock()
         self.alert.connect(self._show)
         self.timer = qtc.QTimer(self)
