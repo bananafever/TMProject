@@ -280,6 +280,7 @@ def align_action_event(session, names: Dict[str, str], subjects: List[str], olds
                    fday=(fday or pos[1]).isoformat())
 
     mismatch: list = []
+    complete_seen: list = []                     # 다른 캘린더 Complete 에서 제목·날짜 확인을 통과했지만 기록이 없어 쓰지 않은 일정 [(제목, 자리)] — missing 대신 알리기만
 
     def locate(pos, sub):
         """해시 주소 (캘린더·제목·날짜) 의 일정 → (실제 자리, 파일명). MOVE 는 파일명을 안 바꾸므로 그 파일명을 다른 캘린더에서도 찾고,
@@ -298,6 +299,7 @@ def align_action_event(session, names: Dict[str, str], subjects: List[str], olds
                 mismatch.append((sub, (c, pos[1]), start))
                 continue
             if c != pos[0] and c == CAL_COMPLETE and (c, start) not in known:
+                complete_seen.append((sub, (c, start)))
                 continue                         # 다른 캘린더에서 발견한 Complete 의 일정은 기록이 가리킬 때만 이 차수 것
             hits.append(((c, start), name, pos[1]))      # 같은 파일명이 두 캘린더에 있으면 서로 다른 파일 둘 — 모두 후보
         return hits
@@ -449,6 +451,9 @@ def align_action_event(session, names: Dict[str, str], subjects: List[str], olds
     if not found and mismatch:
         sub, p, start = mismatch[0]
         return "changed", f"해시 주소의 일정({show(p, sub)})의 실제 날짜가 {start or '종일 일정 아님'} 로 달라 건드리지 않음 — 확인하세요", None
+    if not found and complete_seen:
+        sub, p = complete_seen[0]                # 읽기만 — 기록(synced·silenced·res)은 남기지 않는다(닫힌 이전 차수 일정일 수 있다)
+        return "complete_exists", f"{show(p, sub)} 에 이미 있음 — 이 차수 것인지 확인하세요(기록하지 않음)", None
     if not found:
         return "missing", (f"일정을 찾지 못함 — {', '.join(show(t) for t in targets)} 와 옛 자리 "
                            f"{', '.join(show(p) for p in known if p not in targets) or '없음'} 에 {subjects[0] if subjects else '?'} 없음"), None
@@ -475,6 +480,17 @@ def align_action_event(session, names: Dict[str, str], subjects: List[str], olds
         rec.clear()
         return "missing", f"옛 일정 {show(old, subject)} 이(가) 없어짐", None
     return got
+
+
+def log_calendar_names(session, names: Dict[str, str]) -> None:
+    """네이버 캘린더 이름 목록을 INFO 한 줄로 남기고, 설정의 논리 이름(실제 이름)이 목록에 없으면 WARNING — 읽기만(이미 불러온 목록 재사용, 새 요청 없음)."""
+    found = getattr(session, "_calendars", None)
+    if found is None:
+        return
+    logging.info("네이버 캘린더 목록: " + ", ".join(sorted(found)))
+    missing = [f"{logical}({names[logical]})" for logical in CALENDARS if names.get(logical) not in found]
+    if missing:
+        logging.warning("[기한 확인] 설정한 네이버 캘린더가 목록에 없음: " + ", ".join(missing))
 
 
 def _closed_text(where: str) -> str:

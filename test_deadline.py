@@ -1574,6 +1574,91 @@ class TestWorkflowCalendars(unittest.TestCase):
             self.assertEqual(sorted(a.title.split(" — ")[0] for a in alerts), ["내부 기한 오늘", "대응기한 오늘"])
 
 
+class TestCompleteExists(unittest.TestCase):
+    """12-12 — 기록 없이 Complete 에서 찾은(제목·날짜 확인 통과) 일정은 missing 대신 complete_exists — 읽기만, 기록 없음."""
+    DAY = date(2026, 12, 11)
+    OFFICIAL = date(2026, 12, 5)
+
+    def sync(self, cal, closed=(), tasks=()):
+        rows = [_round(1, due_date=self.OFFICIAL)]
+        syncer = lambda row, olds, want, others=(), rec=None, **kw: dw.align_action_event(cal, NAMES, [SUBJ], olds, want, others, rec, **kw)
+        res, seen = {}, {}
+        out = dw.sync_calendar(conn_for(rows, tasks, list(closed)), self.DAY, {}, syncer, {}, None, {}, res, seen)
+        return out, res
+
+    def moved_to_complete(self):
+        cal = FakeCal()
+        name = cal.put(D, SUBJ, self.OFFICIAL)                       # No_Instructions 에서 만들어진 해시 파일명 — 사용자가 Complete 로 옮겼다
+        cal.store[(C, name)] = cal.store.pop((D, name))
+        return cal
+
+    def test_only_in_complete_without_record_is_complete_exists_and_not_recorded(self):
+        cal = self.moved_to_complete()
+        (alerts, synced, silenced, _c), res = self.sync(cal)
+        self.assertTrue(any(a.title.startswith("Complete 에 이미 있음") for a in alerts), [a.title for a in alerts])
+        self.assertIn("이 차수 것인지 확인하세요(기록하지 않음)", "\n".join(a.text for a in alerts))
+        self.assertEqual((synced, res), ({}, {}))
+        self.assertFalse(any("찾지 못함" in a.title for a in alerts))
+        self.assertEqual((cal.moves, cal.xmoves, cal.deletes, cal.adds), ([], [], [], []))
+
+    def test_nowhere_is_still_missing(self):
+        (alerts, synced, _q, _c), res = self.sync(FakeCal())
+        self.assertTrue(any("찾지 못함" in a.title for a in alerts), [a.title for a in alerts])
+        self.assertFalse(any("Complete 에 이미 있음" in a.title for a in alerts))
+        self.assertEqual((synced, res), ({}, {}))
+
+    def test_closed_round_protection_is_unchanged(self):
+        cal = FakeCal({(SUBJ, self.OFFICIAL)})
+        closed = [_round(9, round_n=1, due_date=self.OFFICIAL)]
+        rows = [_round(1, round_n=2, due_date=date(2026, 12, 20), due_extended=self.OFFICIAL)]
+        syncer = lambda row, olds, want, others=(), rec=None, **kw: dw.align_action_event(cal, NAMES, [SUBJ], olds, want, others, rec, **kw)
+        alerts, synced, _q, _c = dw.sync_calendar(conn_for(rows, [_task(1, "todo", date(2026, 12, 18))], closed), self.DAY, {}, syncer, {}, None, {}, {}, {})
+        self.assertEqual((cal.moves, cal.xmoves, synced), ([], [], {}))
+        self.assertTrue(any(a.title.startswith("닫힌 차수 일정과 겹쳐") for a in alerts))
+
+    def test_calendar_name_log_and_missing_warning(self):
+        sess = types.SimpleNamespace(_calendars={"No_Instructions": "u1", "Response": "u2"})
+        with self.assertLogs(level="INFO") as cm:
+            dw.log_calendar_names(sess, NAMES)
+        text = "\n".join(cm.output)
+        self.assertIn("네이버 캘린더 목록: No_Instructions, Response", text)
+        self.assertIn("WARNING", text)
+        self.assertIn("Complete", text.split("목록에 없음")[1])
+        self.assertNotIn("Response(", text.split("목록에 없음")[1])
+        full = types.SimpleNamespace(_calendars={n: "u" for n in NAMES.values()})
+        with self.assertLogs(level="INFO") as cm:
+            dw.log_calendar_names(full, NAMES)
+        self.assertFalse(any("WARNING" in line for line in cm.output))
+        dw.log_calendar_names(types.SimpleNamespace(_calendars=None), NAMES)     # 아직 안 불러왔으면 아무것도 안 함(새 요청 없음)
+
+    def test_real_action_syncer_logs_once_without_extra_requests(self):
+        import main
+        class Sess:
+            _calendars = None
+            def __init__(self):
+                self.calls = 0
+            def calendars(self):
+                self.calls += 1
+                self._calendars = {n: "u" for n in NAMES.values() if n != NAMES[dw.CAL_COMPLETE]}
+                return self._calendars
+        sess = Sess()
+        def fake_align(session, names, subjects, olds, want, others=(), rec=None, closed=()):
+            session.calendars()
+            return "ok", "있음", want
+        with patch.object(main, "naver_cal", types.SimpleNamespace(Session=lambda: sess)), \
+             patch.object(main, "calendar_names", lambda: NAMES), \
+             patch.object(main, "action_subjects", lambda ref, stage=None: [SUBJ]), \
+             patch.object(dw, "align_action_event", fake_align):
+            sync = main.action_syncer()
+            self.assertEqual(sess.calls, 0)                            # 만들 때는 요청 없음
+            with self.assertLogs(level="INFO") as cm:
+                sync({"ref": "X"}, [], (D, self.OFFICIAL))
+                sync({"ref": "X"}, [], (D, self.OFFICIAL))
+        self.assertEqual(sum("네이버 캘린더 목록" in l for l in cm.output), 1)
+        self.assertEqual(sum("목록에 없음" in l for l in cm.output), 1)
+        self.assertEqual(sess.calls, 2)                                # 로그가 요청을 더하지 않음
+
+
 class TestWatcher(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

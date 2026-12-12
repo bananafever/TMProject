@@ -1600,10 +1600,16 @@ def action_syncer():
     """대응기한 일정을 할 일 상태에 맞는 네이버 캘린더·날짜로 맞추는 함수 — 일정을 새로 만들지도 지우지도 않는다(제자리 날짜 수정·MOVE) (한 번 도는 동안 접속 하나)."""
     session = naver_cal.Session()
     names = calendar_names()
+    logged = []
 
     def sync(row, olds, want, others=(), rec=None, closed=()):
-        return deadline_watch.align_action_event(session, names, action_subjects(row["ref"], row.get("stage")),
-                                                 olds, want, others, rec, closed)
+        try:
+            return deadline_watch.align_action_event(session, names, action_subjects(row["ref"], row.get("stage")),
+                                                     olds, want, others, rec, closed)
+        finally:
+            if not logged and getattr(session, "_calendars", None) is not None:     # 첫 호출이 목록을 불러온 뒤 한 번만(새 요청 없음)
+                logged.append(1)
+                deadline_watch.log_calendar_names(session, names)
     return sync
 
 
