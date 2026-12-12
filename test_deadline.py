@@ -1,6 +1,7 @@
 """기한 확인(deadline_watch.py)·네이버 일정 옮기기·알림(naver_cal.py) 테스트 — NAS·KIPRIS·네이버는 가짜."""
 
 import os
+import types
 import tempfile
 import unittest
 from datetime import date, datetime, time, timedelta
@@ -1578,6 +1579,23 @@ class TestWatcher(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = os.path.join(self.tmp.name, "deadline_state.json")
+
+    def test_tick_syncer_passes_closed_to_the_real_action_syncer(self):
+        """12-12 — Watcher.tick 의 syncer 가 실제 main.action_syncer 의 sync 서명(closed 포함)과 맞아야 한다(가짜 syncer 가 못 잡던 불일치)."""
+        import main
+        OFFICIAL, INTERNAL = date(2026, 12, 24), date(2026, 12, 18)
+        cal = FakeCal({(SUBJ, OFFICIAL)})
+        closed = [_round(9, round_n=1, due_date=OFFICIAL)]
+        rows = [_round(1, round_n=2, due_date=date(2026, 12, 30), due_extended=OFFICIAL)]
+        dw.save_state(self.path, {"warn": "2026-12-11", "ext": "2026-12-10"})
+        conn = conn_for(rows, [_task(1, "todo", INTERNAL)], closed)
+        with patch.object(main, "naver_cal", types.SimpleNamespace(Session=lambda: cal)), \
+             patch.object(main, "calendar_names", lambda: NAMES), \
+             patch.object(main, "action_subjects", lambda ref, stage=None: [SUBJ]):
+            w = dw.Watcher(self.path, lambda: {}, connect=lambda: conn, sync_factory=main.action_syncer, fetch_due=MagicMock(return_value={}))
+            alerts = w.tick(datetime(2026, 12, 11, 17, 1))
+        self.assertFalse(any("맞추기 실패" in a.title for a in alerts), [(a.title, a.text) for a in alerts])
+        self.assertEqual((cal.moves, cal.xmoves), ([], []))
 
     def test_runs_and_records_late(self):
         dw.save_state(self.path, {"warn": "2026-10-22", "ext": "2026-10-22"})

@@ -892,9 +892,11 @@ class Watcher:
         last_ext = max((day for kind, day, _late in runs if kind == "ext"), default=None)
         syncers = []
 
-        def syncer(row, olds, new_day, others=(), rec=None):
+        def syncer(row, olds, new_day, others=(), rec=None, closed=()):
             if not syncers:
                 syncers.append(self.sync_factory())
+            if closed:
+                return syncers[0](row, olds, new_day, others, rec, closed=closed)
             return syncers[0](row, olds, new_day, others, rec)
 
         alerts = []
