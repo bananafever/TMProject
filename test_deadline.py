@@ -32,6 +32,7 @@ class FakeCursor:
     def execute(self, sql, params=None):
         self.conn.executed.append((sql, params))
         self._rows = self.conn.respond(sql, params) if sql.startswith("SELECT") else []
+        self.rowcount = len(self._rows) if sql.startswith("SELECT") else self.conn.update_rowcount
         return 1
 
     def fetchall(self):
@@ -44,6 +45,7 @@ class FakeConn:
     def __init__(self, respond):
         self.respond = respond
         self.executed = []
+        self.update_rowcount = 1
         self.commits = 0
         self.closed = False
 
@@ -151,8 +153,8 @@ class TestCheckExtensions(unittest.TestCase):
         hints = {}
         docs = [_doc("2024-11-18", status="수리"), _doc("2026-10-23")]
         alerts = dw.check_extensions(conn, self.DAY, fetch_docs=lambda app: docs, hints=hints, drift=False)
-        self.assertEqual(conn.updates(), [("UPDATE rounds SET due_extended = %s, ext_status = 'confirmed' WHERE id = %s",
-                                           ("2026-12-23", 7))])
+        self.assertEqual([u[1][:2] for u in conn.updates()], [("2026-12-23", 7)])
+        self.assertIn("p.due_extended < %s", conn.updates()[0][0])
         self.assertEqual(hints, {"7": ["2026-11-23"]})
         self.assertEqual([a.title for a in alerts], ["기연신청서 제출 확인 1건"])
         self.assertIn("기연신청서 2026-10-23 접수중 · 2026-11-23 → 2026-12-23 · 일정은 일정 맞추기가 옮김", alerts[0].lines[0])
@@ -181,7 +183,7 @@ class TestCheckExtensions(unittest.TestCase):
     def test_hints_merge_and_cap(self):
         conn = self._conn([self._asked(ext_months=1, due_extended=date(2026, 12, 23))])
         hints = {"7": ["2026-01-01", "2026-02-01", "2026-03-01", "2026-04-01", "2026-05-01"]}
-        dw.check_extensions(conn, self.DAY, fetch_docs=lambda app: [_doc("2026-10-23")], hints=hints, drift=False)
+        dw.check_extensions(conn, self.DAY, fetch_docs=lambda app: [_doc("2026-10-01"), _doc("2026-10-23")], hints=hints, drift=False)
         self.assertEqual(len(hints["7"]), dw.HINTS_PER_ROUND)
         self.assertEqual(hints["7"][:2], ["2026-12-23", "2026-11-23"])               # 새 옛 기한이 앞
 
@@ -200,21 +202,21 @@ class TestCheckExtensions(unittest.TestCase):
         conn = self._conn([row])
         alerts = dw.check_extensions(conn, date(2026, 10, 24), fetch_docs=lambda app: [_doc("2026-10-23")],
                                      hints=None, drift=False)
-        self.assertEqual(conn.updates()[0][1], ("2027-01-23", 7))
+        self.assertEqual(conn.updates()[0][1][:2], ("2027-01-23", 7))
         self.assertEqual(alerts[0].title, "기연신청서 제출 확인 1건")
         conn = self._conn([row])
         alerts = dw.check_extensions(conn, date(2026, 10, 24), fetch_docs=lambda app: [], hints=None, drift=False)
         self.assertEqual(conn.updates(), [])
         self.assertEqual(alerts[0].title, "기연신청서 제출 확인 안 됨 1건")
 
-    def test_months_unknown_confirms_without_moving(self):
+    def test_months_unknown_assumes_default_and_says_so(self):
+        """12-14 ext_fix — 월수를 모르면 기본 1개월을 가정해(절대 재계산) 올리고 알림에 가정이라고 적는다."""
         conn = self._conn([self._asked()])
         hints = {}
         alerts = dw.check_extensions(conn, self.DAY, fetch_docs=lambda app: [_doc("2026-10-23")], hints=hints,
                                      drift=False)
-        self.assertEqual(conn.updates(), [("UPDATE rounds SET ext_status = 'confirmed' WHERE id = %s", (7,))])
-        self.assertEqual(hints, {})
-        self.assertIn("연장 월수를 몰라", alerts[0].lines[0])
+        self.assertEqual(conn.updates()[0][1][:2], ("2026-12-23", 7))
+        self.assertIn("1개월로 가정", alerts[0].lines[0])
 
     def test_statutory_extension_counts(self):
         """거절결정 뒤 기간은 「[법정기간연장]…」"""
@@ -222,7 +224,7 @@ class TestCheckExtensions(unittest.TestCase):
         name = "[법정기간연장]기간 연장신청서·기간 단축신청서·기간 경과 구제신청서·절차 계속신청서"
         dw.check_extensions(conn, self.DAY, fetch_docs=lambda app: [_doc("2026-10-23", name=name, status="수리")],
                             hints=None, drift=False)
-        self.assertEqual(conn.updates()[0][1], ("2026-12-23", 7))
+        self.assertEqual(conn.updates()[0][1][:2], ("2026-12-23", 7))
 
     def test_kipris_failure_keeps_requested(self):
         conn = self._conn([self._asked()])
@@ -236,8 +238,8 @@ class TestCheckExtensions(unittest.TestCase):
     def test_second_extension_adds_to_extended(self):
         conn = self._conn([self._asked(due_extended=date(2026, 12, 23), ext_months=1)])
         hints = {}
-        dw.check_extensions(conn, self.DAY, fetch_docs=lambda app: [_doc("2026-10-23")], hints=hints, drift=False)
-        self.assertEqual(conn.updates()[0][1], ("2027-01-23", 7))
+        dw.check_extensions(conn, self.DAY, fetch_docs=lambda app: [_doc("2026-10-01"), _doc("2026-10-23")], hints=hints, drift=False)
+        self.assertEqual(conn.updates()[0][1][:2], ("2027-01-23", 7))         # 절대 재계산: 11-23 + 신청서 2건 × 1개월
         self.assertEqual(hints["7"], ["2026-12-23", "2026-11-23"])
 
     def test_drift_without_request(self):
@@ -1687,7 +1689,7 @@ class TestUnrequestedExtensions(unittest.TestCase):
     def test_filed_without_request_raises_due_confirms_and_leaves_hint(self):
         hints = {}
         conn, alerts, calls = self._run([self._row()], [_doc("2026-11-16", status="수리")], hints)
-        self.assertEqual(conn.updates(), [("UPDATE rounds SET due_extended = %s, ext_status = 'confirmed' WHERE id = %s", ("2026-12-20", 1))])
+        self.assertEqual([u[1][:2] for u in conn.updates()], [("2026-12-20", 1)])
         self.assertEqual(hints, {"1": ["2026-11-20"]})
         self.assertEqual(calls, ["10-2025-7000694"])
         self.assertEqual([a.title for a in alerts], ["의뢰 없이 접수된 기연신청서 반영 1건"])
@@ -1774,7 +1776,7 @@ class TestUnrequestedExtensions(unittest.TestCase):
         row = self._row()
         conn = FakeConn(lambda sql, p: [row])
         alerts = dw.check_deadlines(conn, self.DUE, today=self.DUE, fetch_docs=lambda a: [_doc("2026-11-16")])
-        self.assertEqual([a.title for a in alerts], ["대응기한 오늘 — 기연 접수됨, 17:00 에 기한 갱신 1건"])
+        self.assertEqual([a.title for a in alerts], ["대응기한 오늘 — 기연 접수됨, 17:00 에 갱신 1건"])
         self.assertEqual(conn.updates(), [])
         alerts = dw.check_deadlines(conn, self.DUE, today=self.DUE, fetch_docs=lambda a: [])            # 접수 없음 → 기존 경고
         self.assertEqual([a.title for a in alerts], ["대응기한 오늘 — 제출·기연 없음 1건"])
@@ -1799,6 +1801,113 @@ class TestUnrequestedExtensions(unittest.TestCase):
             self.assertIn("의뢰 없이 접수된 기연신청서 반영 1건", [a.title for a in alerts])
             conn.commit.assert_called()
             self.assertEqual(dw.load_state(path)["prev"], {"1": ["2026-11-20"]})
+
+
+class TestExtensionFix(unittest.TestCase):
+    """12-14 ext_fix — x1 보류 5건 + 판별: 두 경로 같은 절대 재계산, 종결 신호, 한 서류는 한 차수, 조건부 쓰기, 정오 3건↑, 거절결정 판별."""
+    DAY = date(2026, 11, 18)
+    DUE = date(2026, 11, 20)
+
+    def _row(self, id_=1, **kw):
+        extra = {k: kw.pop(k) for k in ("issuance_date", "round_kind") if k in kw}
+        row = _round(id_, due_date=kw.pop("due_date", self.DUE), **kw)
+        row.update({"issuance_date": None, "round_kind": None, **extra})
+        return row
+
+    def _conn(self, rows, siblings=(), requested=()):
+        def respond(sql, params):
+            if sql.startswith("SELECT p.id, p.issuance_date"):
+                return list(siblings)
+            if "ext_status IN ('requested', 'unconfirmed')" in sql:
+                return list(requested)
+            return list(rows) if "ext_status IN ('', 'confirmed')" in sql else []
+        return FakeConn(respond)
+
+    # 1 — 두 경로가 같은 신청서를 두 번 세지 않는다
+    def test_requested_path_does_not_stack_on_already_reflected_filings(self):
+        row = self._row(due_extended=date(2027, 1, 20), ext_status="requested", ext_months=1, ext_requested_at=datetime(2026, 11, 16, 9, 0))
+        conn = self._conn([], requested=[row])
+        dw.check_extensions(conn, self.DAY, fetch_docs=lambda a: [_doc("2026-11-01"), _doc("2026-11-16")], hints={}, drift=False)
+        self.assertEqual([u for u in conn.updates() if "due_extended" in u[0]], [])         # 11-20 + 2건×1개월 = 01-20 = 이미 반영
+        self.assertEqual(len(conn.updates()), 1)                                              # confirmed 표시만
+
+    def test_unrequested_then_request_for_same_filing_adds_nothing(self):
+        conn = self._conn([self._row()])
+        dw.unrequested_extensions(conn, self.DAY, fetch_docs=lambda a: [_doc("2026-11-16")], hints={})
+        self.assertEqual(conn.updates()[0][1][:2], ("2026-12-20", 1))
+        row = self._row(due_extended=date(2026, 12, 20), ext_status="requested", ext_months=1, ext_requested_at=datetime(2026, 11, 16, 17, 30))
+        conn2 = self._conn([], requested=[row])
+        dw.check_extensions(conn2, self.DAY, fetch_docs=lambda a: [_doc("2026-11-16")], hints={}, drift=False)
+        self.assertEqual([u for u in conn2.updates() if "due_extended" in u[0]], [])
+
+    # 2 — 종결 신호
+    def test_candidates_and_writes_require_every_closing_signal(self):
+        conn = self._conn([self._row()])
+        dw.unrequested_extensions(conn, self.DAY, fetch_docs=lambda a: [_doc("2026-11-16")], hints={})
+        select, update = conn.executed[0][0], conn.updates()[0][0]
+        for sql in (select, update):
+            self.assertIn("p.closed_date IS NULL", sql)
+            self.assertIn("p.submitted_date IS NULL", sql)
+            self.assertIn("'completed', 'allowed', 'abandoned'", sql)
+
+    # 3 — 한 서류는 한 차수에만
+    def test_one_filing_goes_only_to_the_latest_issued_round(self):
+        r1 = self._row(1, issuance_date="2026-10-01", due_date=date(2026, 11, 20))
+        r2 = self._row(2, issuance_date="2026-11-10", due_date=date(2026, 11, 21), round_n=3)
+        sibs = [{"id": 1, "issuance_date": "2026-10-01"}, {"id": 2, "issuance_date": "2026-11-10"}]
+        conn = self._conn([r1, r2], sibs)
+        dw.unrequested_extensions(conn, self.DAY, fetch_docs=lambda a: [_doc("2026-11-16")], hints={})
+        self.assertEqual([u[1][1] for u in conn.updates()], [2])                    # R2 만
+        r1_only = self._conn([r1], sibs)                                           # R2 는 후보가 아니어도(닫힘 포함) 판단에 쓴다
+        dw.unrequested_extensions(r1_only, self.DAY, fetch_docs=lambda a: [_doc("2026-11-16")], hints={})
+        self.assertEqual(r1_only.updates(), [])
+        before = self._conn([r1], sibs)                                            # R2 발송(11-10) 이전에 낸 신청서는 R1 것
+        dw.unrequested_extensions(before, self.DAY, fetch_docs=lambda a: [_doc("2026-11-05")], hints={})
+        self.assertEqual([u[1][1] for u in before.updates()], [1])
+
+    # 4 — 조건부 쓰기
+    def test_conditional_write_skips_everything_when_nothing_changed(self):
+        conn = self._conn([self._row()])
+        conn.update_rowcount = 0
+        hints = {}
+        alerts = dw.unrequested_extensions(conn, self.DAY, fetch_docs=lambda a: [_doc("2026-11-16")], hints=hints)
+        self.assertEqual((hints, alerts), ({}, []))
+        self.assertEqual(len(conn.updates()), 1)                                    # 시도 한 번뿐 — ext_status 만 따로 쓰지 않는다
+        self.assertIn("p.due_extended IS NULL OR p.due_extended < %s", conn.updates()[0][0])
+        row = self._row(ext_status="requested", ext_months=1, ext_requested_at=datetime(2026, 11, 16, 9, 0))
+        conn2 = self._conn([], requested=[row])
+        conn2.update_rowcount = 0
+        hints = {}
+        dw.check_extensions(conn2, self.DAY, fetch_docs=lambda a: [_doc("2026-11-16")], hints=hints, drift=False)
+        self.assertEqual((hints, len(conn2.updates())), ({}, 1))
+
+    # 5 — 정오 알림
+    def test_noon_three_or_more_final_rejection_keeps_deadline_alert(self):
+        row = self._row(stage="거절결정서", round_kind="FinalRejection")
+        conn = FakeConn(lambda sql, p: [row] if "FROM rounds p JOIN cases" in sql and "BETWEEN" not in sql and not sql.startswith("SELECT p.id, p.issuance") else [])
+        docs = [_doc("2026-11-01"), _doc("2026-11-10"), _doc("2026-11-16")]
+        alerts = dw.check_deadlines(conn, self.DUE, today=self.DUE, fetch_docs=lambda a: docs)
+        self.assertEqual([a.title for a in alerts], ["대응기한 오늘 — 제출·기연 없음 1건"])
+        self.assertIn("연장 3건 이상 — 사람이 확인", alerts[0].lines[0])
+        alerts = dw.check_deadlines(conn, self.DUE, today=self.DUE, fetch_docs=lambda a: docs[1:])
+        self.assertEqual([a.title for a in alerts], ["대응기한 오늘 — 기연 접수됨, 17:00 에 갱신 1건"])
+
+    def test_over_limit_text_matches_what_actually_can_happen(self):
+        row = self._row(stage="거절결정서")
+        conn = self._conn([row])
+        alerts = dw.unrequested_extensions(conn, self.DAY, fetch_docs=lambda a: [_doc("2026-11-01"), _doc("2026-11-10"), _doc("2026-11-16")], hints={})
+        self.assertEqual(conn.updates(), [])
+        self.assertIn("이 확인은 기한을 올리지 않음", alerts[0].title)
+        self.assertIn("KIPRIS 반영 기한이 더 늦으면 그것으로 고쳐질 수 있음", alerts[0].lines[0])
+
+    # 6 — 거절결정 판별(ChekPat casefile/store.py _STAGE_RULES 와 같게)
+    def test_final_rejection_detection_matches_chekpat_rules(self):
+        for stage in ("FR", "Final Rejection", "final rejection", "거절 결정서", "거절결정서", "특허거절결정서", "재심사 거절결정서", "재심사후 거절결정서"):
+            self.assertTrue(dw.is_final_rejection({"stage": stage}), stage)
+        for stage in ("거절예고(진보성)", "보정각하결정서", "의견제출통지서", "OA", "", "FRAME"):
+            self.assertFalse(dw.is_final_rejection({"stage": stage}), stage)
+        self.assertTrue(dw.is_final_rejection({"stage": "x", "round_kind": "Reexam"}))
+        self.assertFalse(dw.is_final_rejection({"stage": "거절결정서", "round_kind": "OA"}))
 
 
 class TestWatcher(unittest.TestCase):
@@ -1898,7 +2007,7 @@ class TestWatcher(unittest.TestCase):
     def test_drift_only_on_last_ext_day(self):
         dw.save_state(self.path, {"warn": "2026-10-24", "ext": "2026-10-21"})
         seen = []
-        with patch.object(dw, "check_extensions", side_effect=lambda conn, day, docs, due, hints, drift: seen.append(
+        with patch.object(dw, "check_extensions", side_effect=lambda conn, day, docs, due, hints, drift, **kw: seen.append(
                 (day, drift)) or []):
             dw.Watcher(self.path, lambda: {}, connect=lambda: FakeConn(lambda s, p: [])).tick(
                 datetime(2026, 10, 24, 18, 0))

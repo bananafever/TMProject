@@ -47,6 +47,7 @@ LATE_PREFIX = "늦은 알림"
 
 _OPEN = ("p.submitted_date IS NULL AND (p.status IS NULL OR p.status NOT IN (%s))"
          % ", ".join("'%s'" % s for s in CLOSED_STATUSES))
+_OPEN_STRICT = _OPEN + " AND p.closed_date IS NULL"      # 연장 기한을 쓰는 곳 — 종결 신호를 모두(closed_date 만 적힌 차수도 닫힌 것)
 _ROUND_COLS = ("p.id, r.ref, r.app_no, p.stage, p.round_n, p.due_date, p.due_extended, p.ext_status, "
                "p.ext_requested_at, p.ext_months, p.issuance_date, p.round_kind, COALESCE(p.due_extended, p.due_date) AS due")
 _EXT_DOC = re.compile(r"\[(지정|법정)기간연장\]")   # 「[지정기간연장]기간 연장신청서·…」 — 「법정기간연장승인서」 는 아니다
@@ -186,26 +187,29 @@ def check_deadlines(conn, day: date, today: Optional[date] = None, fetch_docs=No
         return []
     docs = _KiprisCache(fetch_docs) if fetch_docs else None
     lines, filed_lines = [], []
-    for r in rows:
-        extra = ""
-        if docs is not None and not r.get("ext_status") and as_date(r.get("due_date")):
-            try:
-                filed = filed_extensions(docs.get(r), extension_floor(r))
-                new, _a, warn = target_due(r, len(filed), default_months)
-                current = as_date(r.get("due"))
-                if filed and (warn or (new and current and new > current)):
-                    filed_lines.append(f"{round_label(r)} — 접수일 {', '.join(d.receipt_date for d in filed)}" + (f" ⚠ {warn}" if warn else ""))
-                    continue
-            except kipris.KiprisError as e:
-                logging.error(f"기한일 경고 KIPRIS 확인 실패: {round_label(r)} — {e}")
-                extra = f" (KIPRIS 확인 실패 — {e})"
-        lines.append(round_label(r) + (" — 기연 의뢰했으나 기연신청서 제출 확인 안 됨" if r.get("ext_status") == "unconfirmed" else "") + extra)
+    with conn.cursor() as cur:
+        for r in rows:
+            extra = ""
+            if docs is not None and not r.get("ext_status") and as_date(r.get("due_date")):
+                try:
+                    filed = attributed_filings(cur, r, docs.get(r))
+                    new, _a, warn = target_due(r, len(filed), default_months)
+                    current = as_date(r.get("due"))
+                    if filed and warn:           # 3건↑ — 17:00 은 올리지 않는다: 마감 경고는 그대로 두고 사람이 확인하게만 덧붙인다
+                        extra = f" (연장 {len(filed)}건 이상 — 사람이 확인)"
+                    elif filed and new and current and new > current:
+                        filed_lines.append(f"{round_label(r)} — 접수일 {', '.join(d.receipt_date for d in filed)}")
+                        continue
+                except kipris.KiprisError as e:
+                    logging.error(f"기한일 경고 KIPRIS 확인 실패: {round_label(r)} — {e}")
+                    extra = f" (KIPRIS 확인 실패 — {e})"
+            lines.append(round_label(r) + (" — 기연 의뢰했으나 기연신청서 제출 확인 안 됨" if r.get("ext_status") == "unconfirmed" else "") + extra)
     when = "오늘" if day == (today or date.today()) else day.isoformat()
     alerts = []
     if lines:
         alerts.append(Alert(f"대응기한 {when} — 제출·기연 없음 {len(lines)}건", lines, day=day))
     if filed_lines:
-        alerts.append(Alert(f"대응기한 {when} — 기연 접수됨, 17:00 에 기한 갱신 {len(filed_lines)}건", filed_lines, day=day))
+        alerts.append(Alert(f"대응기한 {when} — 기연 접수됨, 17:00 에 갱신 {len(filed_lines)}건", filed_lines, day=day))
     return alerts
 
 
@@ -803,9 +807,63 @@ def extension_filed(docs: List[kipris.Document], since: date) -> Optional[kipris
 
 # ── 기연신청서 셈 (의뢰 기록 없이도) ─────────────────────────────────────
 
+_REEXAM_STAGE = re.compile(r"재심사\s*(후\s*)?거절\s*결정")
+_DISMISS_STAGE = re.compile(r"보정\s*각하")
+_FR_STAGE = re.compile(r"거절\s*결정|final\s*rejection|\bFR\b", re.I)    # ChekPat casefile/store.py `_STAGE_RULES` 와 같은 순서·규칙(재심사 → 보정각하 → 거절결정)
+
+
 def is_final_rejection(row: dict) -> bool:
-    """거절결정·재심사 거절결정 차수인가 — 30일 단위 연장. 거절예고(OA 계열)는 아니다."""
-    return (row.get("round_kind") or "") in ("FinalRejection", "Reexam") or "거절결정" in (row.get("stage") or "")
+    """거절결정·재심사 거절결정 차수인가 — 30일 단위 연장. 거절예고(OA 계열)·보정각하는 아니다. round_kind 가 있으면 그것이 먼저."""
+    kind = row.get("round_kind") or ""
+    if kind:
+        return kind in ("FinalRejection", "Reexam")
+    stage = row.get("stage") or ""
+    if _REEXAM_STAGE.search(stage):
+        return True
+    if _DISMISS_STAGE.search(stage):
+        return False
+    return bool(_FR_STAGE.search(stage))
+
+
+def round_siblings(cur, row: dict) -> List[dict]:
+    """같은 출원번호의 모든 차수(후보 아닌 것·닫힌 것 포함)의 발송일 — 신청서를 한 차수에만 귀속시키는 데 쓴다. DB 만 읽는다."""
+    app_no = row.get("app_no")
+    if not app_no:
+        return []
+    cur.execute("SELECT p.id, p.issuance_date FROM rounds p JOIN cases r ON r.id = p.case_id WHERE r.app_no = %s", (app_no,))
+    return list(cur.fetchall())
+
+
+def attributed_filings(cur, row: dict, docs: List[kipris.Document]) -> List[kipris.Document]:
+    """이 차수에 속하는 기간연장신청서 — 접수일 이전(≤)에 발송된 차수 중 **발송일이 가장 늦은 차수 하나**에만 귀속한다
+    (같은 출원번호의 R1·R2 가 모두 후보여도 한 서류로 둘 다 올리지 않는다). 이 차수의 발송일을 모르면 하한만으로 센다."""
+    found = filed_extensions(docs, extension_floor(row))
+    mine = as_date(row.get("issuance_date"))
+    if not found or mine is None:
+        return found
+    sibs = []
+    for sib in round_siblings(cur, row):
+        day = as_date(sib.get("issuance_date"))
+        if day is not None and sib.get("id") != row.get("id"):
+            sibs.append((day, sib.get("id")))
+    out = []
+    for doc in found:
+        received = as_date(doc.receipt_date)
+        if any(d <= received and (d > mine or (d == mine and str(i) > str(row.get("id")))) for d, i in sibs):
+            continue                             # 더 늦게 발송된 차수가 이 접수일 이전에 있다 — 그 차수의 신청서
+        out.append(doc)
+    return out
+
+
+def raise_due(cur, row: dict, new: date) -> bool:
+    """조건부 쓰기 — 읽은 뒤 다른 쪽이 더 늦은 기한을 적었거나 차수가 닫혔으면 아무것도 쓰지 않는다(ext_status 도 그대로). 썼으면 True."""
+    cur.execute("UPDATE rounds p SET p.due_extended = %s, p.ext_status = 'confirmed' WHERE p.id = %s"
+                f" AND (p.due_extended IS NULL OR p.due_extended < %s) AND {_OPEN_STRICT}",
+                (new.isoformat(), row["id"], new.isoformat()))
+    if getattr(cur, "rowcount", 1) == 0:
+        logging.warning(f"기한 쓰기 건너뜀(그새 바뀜): {round_label(row)} → {new}")
+        return False
+    return True
 
 
 def extension_floor(row: dict) -> Optional[date]:
@@ -834,7 +892,7 @@ def target_due(row: dict, count: int, default_months: int = DEFAULT_EXT_MONTHS):
         return None, False, ""
     if is_final_rejection(row):
         if count > FR_MAX_EXTENSIONS:
-            return None, False, f"신청서 {count}건 — 30일 연장은 최대 {FR_MAX_EXTENSIONS}회라 기한을 올리지 않음"
+            return None, False, f"신청서 {count}건 — 30일 연장은 최대 {FR_MAX_EXTENSIONS}회라 이 확인은 기한을 올리지 않음(KIPRIS 반영 기한이 더 늦으면 그것으로 고쳐질 수 있음) — 사람이 확인"
         return base + timedelta(days=FR_DAY_STEP * count), False, ""
     months = row.get("ext_months")
     assumed = not months
@@ -855,7 +913,7 @@ def _hint(hints: Optional[dict], row: dict, *old_days) -> str:
 
 
 def check_extensions(conn, day: date, fetch_docs=kipris.fetch_documents, fetch_due=kipris.fetch_due_dates,
-                     hints: Optional[dict] = None, drift=True) -> List[Alert]:
+                     hints: Optional[dict] = None, drift=True, default_months: int = DEFAULT_EXT_MONTHS) -> List[Alert]:
     """기연을 의뢰한 차수에 기간연장신청서가 들어갔는지 KIPRIS 서류 목록으로 확인한다(+ drift 면 KIPRIS 기한이 바뀐 차수).
 
     일정은 건드리지 않는다 — 기한이 바뀐 차수의 옛 기한을 `hints`({차수 id: [옛 기한 ISO]}) 에 남기면 일정 맞추기가 옛 일정을 찾는 후보로 쓴다.
@@ -884,26 +942,21 @@ def check_extensions(conn, day: date, fetch_docs=kipris.fetch_documents, fetch_d
                 logging.warning(f"기연신청서 제출 확인 안 됨: {label} — {since} 이후 접수된 기간연장신청서 없음")
                 unconfirmed.append(f"{label} — {since} 이후 낸 기간연장신청서가 KIPRIS 에 없음")
                 continue
-            months = row.get("ext_months")
-            if is_final_rejection(row):          # 거절결정류 — 월수가 없어도 30일 × 신청서 건수(최대 2회)
-                n = len(filed_extensions(docs.get(row), extension_floor(row))) or 1
-                new, _assumed, warn = target_due(row, n)
-                if warn:
-                    cur.execute("UPDATE rounds SET ext_status = 'confirmed' WHERE id = %s", (row["id"],))
-                    confirmed.append(f"{label}: ⚠ {warn}")
-                    continue
-                if new and current and new <= current:
-                    new = None                   # 이미 그 이상으로 적혀 있다 — 내리지 않는다
-            else:
-                new = current + relativedelta(months=int(months)) if current and months else None
-            if new:
-                cur.execute("UPDATE rounds SET due_extended = %s, ext_status = 'confirmed' WHERE id = %s",
-                            (new.isoformat(), row["id"]))
-                moved = _hint(hints, row, current, as_date(row.get("due_date")))
-                change = f"{current} → {new}" + (f" · {moved}" if moved else "")
+            mine = attributed_filings(cur, row, docs.get(row))
+            new, assumed, warn = target_due(row, max(len(mine), 1), default_months)     # 의뢰 경로도 같은 절대 재계산 — current + months 로 더하지 않는다
+            note = f" · 월수를 몰라 {default_months}개월로 가정 — 확인하세요" if assumed else ""
+            if warn:
+                cur.execute("UPDATE rounds SET ext_status = 'confirmed' WHERE id = %s", (row["id"],))
+                change = f"⚠ {warn}"
+            elif new and current and new > current:
+                if raise_due(cur, row, new):
+                    moved = _hint(hints, row, current, as_date(row.get("due_date")))
+                    change = f"{current} → {new}{note}" + (f" · {moved}" if moved else "")
+                else:
+                    change = "기한을 쓰려는 사이 다른 쪽이 바꿔 쓰지 않음 — 다음에 다시 확인"
             else:
                 cur.execute("UPDATE rounds SET ext_status = 'confirmed' WHERE id = %s", (row["id"],))
-                change = "연장 월수를 몰라 대응기한·일정은 그대로 — KIPRIS 기한이 늘면 고칩니다"
+                change = f"기한 {current} 에 이미 반영돼 있음"
             text = f"기연신청서 {filed.receipt_date} {filed.status} · {change}"
             logging.info(f"기연신청서 제출 확인: {label} — {text}")
             confirmed.append(f"{label}: {text}")
@@ -963,14 +1016,14 @@ def unrequested_extensions(conn, day: date, fetch_docs=kipris.fetch_documents, h
     raised, warned, failed = [], [], []
     with conn.cursor() as cur:
         cur.execute(f"SELECT {_ROUND_COLS} FROM rounds p JOIN cases r ON r.id = p.case_id"
-                    f" WHERE {_OPEN} AND (p.ext_status IS NULL OR p.ext_status IN ('', 'confirmed'))"
+                    f" WHERE {_OPEN_STRICT} AND (p.ext_status IS NULL OR p.ext_status IN ('', 'confirmed'))"
                     " AND p.due_date IS NOT NULL AND COALESCE(p.due_extended, p.due_date) BETWEEN %s AND %s"
                     " AND r.app_no IS NOT NULL AND r.app_no <> '' ORDER BY r.ref, p.round_n",
                     ((day - timedelta(days=UNREQ_BEHIND_DAYS)).isoformat(), (day + timedelta(days=UNREQ_AHEAD_DAYS)).isoformat()))
         for row in cur.fetchall():
             label, current = round_label(row), as_date(row.get("due"))
             try:
-                filed = filed_extensions(docs.get(row), extension_floor(row))
+                filed = attributed_filings(cur, row, docs.get(row))
             except kipris.KiprisError as e:
                 logging.error(f"의뢰 없는 기연 확인 KIPRIS 실패: {label} — {e}")
                 failed.append(f"{label} — KIPRIS 조회 실패({e}), 내일 다시 확인")
@@ -984,7 +1037,8 @@ def unrequested_extensions(conn, day: date, fetch_docs=kipris.fetch_documents, h
                 continue
             if not (new and current and new > current):
                 continue                         # 이미 반영돼 있다 — 변화 없음
-            cur.execute("UPDATE rounds SET due_extended = %s, ext_status = 'confirmed' WHERE id = %s", (new.isoformat(), row["id"]))
+            if not raise_due(cur, row, new):
+                continue                         # 그새 다른 쪽이 더 늦게 적었거나 닫혔다 — 아무것도 안 쓴다
             moved = _hint(hints, row, current, as_date(row.get("due_date")))
             note = f" · 월수를 몰라 {default_months}개월로 가정 — 확인하세요" if assumed else ""
             line = (f"{label}: 접수일 {', '.join(d.receipt_date for d in filed)}, 새 기한 {current} → {new}{note}"
@@ -993,7 +1047,7 @@ def unrequested_extensions(conn, day: date, fetch_docs=kipris.fetch_documents, h
             raised.append(line)
     alerts = []
     for title, lines in ((f"기간연장 확인 실패 {len(failed)}건", failed),
-                         (f"기연신청서 건수 초과 — 기한을 올리지 않음 {len(warned)}건", warned),
+                         (f"기연신청서 건수 초과 — 이 확인은 기한을 올리지 않음 {len(warned)}건", warned),
                          (f"의뢰 없이 접수된 기연신청서 반영 {len(raised)}건", raised)):
         if lines:
             alerts.append(Alert(title, lines, day=day))
@@ -1056,7 +1110,8 @@ class Watcher:
                         hints = dict(load_state(self.state_path).get("prev") or {})
                         before = {k: list(v) for k, v in hints.items()}
                         got = unrequested_extensions(conn, day, self.fetch_docs, hints, self.default_months())
-                        got += check_extensions(conn, day, self.fetch_docs, self.fetch_due, hints, drift=(day == last_ext))
+                        got += check_extensions(conn, day, self.fetch_docs, self.fetch_due, hints, drift=(day == last_ext),
+                                                default_months=self.default_months())
                         if hints != before:              # 옛 기한은 DB 커밋·일정 이동 **앞서** 파일에 — 못 쓰면 커밋하지 않고 다음에 다시
                             st0 = load_state(self.state_path)
                             st0["prev"] = hints
