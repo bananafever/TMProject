@@ -1659,6 +1659,148 @@ class TestCompleteExists(unittest.TestCase):
         self.assertEqual(sess.calls, 2)                                # 로그가 요청을 더하지 않음
 
 
+class TestUnrequestedExtensions(unittest.TestCase):
+    """12-14 — ChekPat 의뢰 기록 없이 접수된 기간연장신청서 인정(접수일 기준·수리 무시), 절대 재계산, FR 30일 최대 2회."""
+    DAY = date(2026, 11, 18)
+    DUE = date(2026, 11, 20)
+
+    def _row(self, id_=1, **kw):
+        extra = {k: kw.pop(k) for k in ("issuance_date", "round_kind") if k in kw}
+        row = _round(id_, due_date=kw.pop("due_date", self.DUE), **kw)
+        row.update({"issuance_date": None, "round_kind": None, **extra})
+        return row
+
+    def _conn(self, rows):
+        return FakeConn(lambda sql, params: list(rows) if "ext_status IN ('', 'confirmed')" in sql else [])
+
+    def _run(self, rows, docs, hints=None, **kw):
+        conn = self._conn(rows)
+        calls = []
+        def fetch(app):
+            calls.append(app)
+            if isinstance(docs, Exception):
+                raise docs
+            return docs
+        alerts = dw.unrequested_extensions(conn, self.DAY, fetch_docs=fetch, hints=hints, **kw)
+        return conn, alerts, calls
+
+    def test_filed_without_request_raises_due_confirms_and_leaves_hint(self):
+        hints = {}
+        conn, alerts, calls = self._run([self._row()], [_doc("2026-11-16", status="수리")], hints)
+        self.assertEqual(conn.updates(), [("UPDATE rounds SET due_extended = %s, ext_status = 'confirmed' WHERE id = %s", ("2026-12-20", 1))])
+        self.assertEqual(hints, {"1": ["2026-11-20"]})
+        self.assertEqual(calls, ["10-2025-7000694"])
+        self.assertEqual([a.title for a in alerts], ["의뢰 없이 접수된 기연신청서 반영 1건"])
+        self.assertIn("접수일 2026-11-16, 새 기한 2026-11-20 → 2026-12-20", alerts[0].lines[0])
+        self.assertIn("1개월로 가정", alerts[0].lines[0])
+        sql, params = conn.executed[0]
+        self.assertIn("ext_status IN ('', 'confirmed')", sql)
+        self.assertNotIn("'requested'", sql)
+        self.assertEqual(params, ("2026-11-16", "2026-11-21"))          # 후보 창 [day-2, day+3]
+
+    def test_receipt_status_is_ignored(self):
+        for status in ("접수중", "수리", "반려"):
+            conn, alerts, _c = self._run([self._row()], [_doc("2026-11-16", status=status)])
+            self.assertEqual(len(conn.updates()), 1, status)
+
+    def test_rerun_after_reflecting_changes_nothing(self):
+        row = self._row(due_extended=date(2026, 12, 20))
+        conn, alerts, _c = self._run([row], [_doc("2026-11-16")])
+        self.assertEqual((conn.updates(), alerts), ([], []))
+
+    def test_two_filings_two_months_and_explicit_months_are_not_assumed(self):
+        conn, alerts, _c = self._run([self._row()], [_doc("2026-11-10"), _doc("2026-11-16")])
+        self.assertEqual(conn.updates()[0][1][0], "2027-01-20")
+        conn, alerts, _c = self._run([self._row(ext_months=2)], [_doc("2026-11-16")])
+        self.assertEqual(conn.updates()[0][1][0], "2027-01-20")
+        self.assertNotIn("가정", alerts[0].lines[0])
+
+    def test_default_months_setting(self):
+        conn, _a, _c = self._run([self._row()], [_doc("2026-11-16")], default_months=2)
+        self.assertEqual(conn.updates()[0][1][0], "2027-01-20")
+
+    def test_final_rejection_30_days_up_to_two_then_warning(self):
+        fr = lambda: self._row(stage="거절결정서", round_kind="FinalRejection")
+        conn, alerts, _c = self._run([fr()], [_doc("2026-11-16")])
+        self.assertEqual(conn.updates()[0][1][0], "2026-12-20")
+        self.assertNotIn("가정", alerts[0].lines[0])
+        conn, _a, _c = self._run([fr()], [_doc("2026-11-10"), _doc("2026-11-16")])
+        self.assertEqual(conn.updates()[0][1][0], "2027-01-19")
+        conn, alerts, _c = self._run([fr()], [_doc("2026-11-01"), _doc("2026-11-10"), _doc("2026-11-16")])
+        self.assertEqual(conn.updates(), [])
+        self.assertTrue(alerts[0].title.startswith("기연신청서 건수 초과"))
+        conn, _a, _c = self._run([self._row(stage="거절결정서")], [_doc("2026-11-16")])         # round_kind 없이 단계 이름으로도
+        self.assertEqual(conn.updates()[0][1][0], "2026-12-20")
+
+    def test_older_round_filings_before_the_floor_are_excluded(self):
+        old = _doc("2026-06-01")                                              # 대응기한 4개월 전(07-20)보다 앞
+        conn, alerts, _c = self._run([self._row()], [old])
+        self.assertEqual((conn.updates(), alerts), ([], []))
+        row = self._row(issuance_date="2026-10-20")                           # 통지서 발송일보다 앞서 접수한 것
+        conn, _a, _c = self._run([row], [_doc("2026-10-10"), _doc("2026-11-16")])
+        self.assertEqual(conn.updates()[0][1][0], "2026-12-20")               # 1건만
+
+    def test_does_not_raise_when_target_not_after_current(self):
+        row = self._row(due_extended=date(2027, 3, 1))
+        conn, alerts, _c = self._run([row], [_doc("2026-11-16")])
+        self.assertEqual((conn.updates(), alerts), ([], []))
+
+    def test_kipris_failure_alerts_and_changes_nothing(self):
+        conn, alerts, _c = self._run([self._row()], kipris.KiprisError("실패"))
+        self.assertEqual(conn.updates(), [])
+        self.assertEqual([a.title for a in alerts], ["기간연장 확인 실패 1건"])
+
+    def test_no_candidates_means_no_kipris_calls(self):
+        conn, alerts, calls = self._run([], [_doc("2026-11-16")])
+        self.assertEqual((calls, alerts), ([], []))
+
+    def test_first_unrequested_then_second_request_chain(self):
+        """1차 무의뢰(11-20→12-20) 뒤 12-11 의 2차 의뢰는 12-20+1개월 = 01-20."""
+        conn, _a, _c = self._run([self._row()], [_doc("2026-11-16")])
+        self.assertEqual(conn.updates()[0][1][0], "2026-12-20")
+        second = self._row(due_extended=date(2026, 12, 20), ext_status="requested", ext_months=1,
+                           ext_requested_at=datetime(2026, 12, 11, 10, 0))
+        conn2 = FakeConn(lambda sql, p: [second] if "ext_status IN ('requested', 'unconfirmed')" in sql else [])
+        alerts = dw.check_extensions(conn2, date(2026, 12, 11), fetch_docs=lambda a: [_doc("2026-11-16"), _doc("2026-12-11")], hints={}, drift=False)
+        self.assertEqual(conn2.updates()[0][1][0], "2027-01-20")
+
+    def test_requested_final_rejection_without_months_uses_30_days(self):
+        row = self._row(stage="거절결정서", round_kind="FinalRejection", ext_status="requested", ext_requested_at=datetime(2026, 11, 16, 9, 0))
+        conn = FakeConn(lambda sql, p: [row] if "ext_status IN ('requested', 'unconfirmed')" in sql else [])
+        dw.check_extensions(conn, self.DAY, fetch_docs=lambda a: [_doc("2026-11-16")], hints={}, drift=False)
+        self.assertEqual(conn.updates()[0][1][0], "2026-12-20")
+
+    def test_noon_alert_replaced_when_extension_already_filed(self):
+        row = self._row()
+        conn = FakeConn(lambda sql, p: [row])
+        alerts = dw.check_deadlines(conn, self.DUE, today=self.DUE, fetch_docs=lambda a: [_doc("2026-11-16")])
+        self.assertEqual([a.title for a in alerts], ["대응기한 오늘 — 기연 접수됨, 17:00 에 기한 갱신 1건"])
+        self.assertEqual(conn.updates(), [])
+        alerts = dw.check_deadlines(conn, self.DUE, today=self.DUE, fetch_docs=lambda a: [])            # 접수 없음 → 기존 경고
+        self.assertEqual([a.title for a in alerts], ["대응기한 오늘 — 제출·기연 없음 1건"])
+
+    def test_noon_kipris_failure_keeps_old_alert_with_note(self):
+        conn = FakeConn(lambda sql, p: [self._row()])
+        def boom(app):
+            raise kipris.KiprisError("막힘")
+        alerts = dw.check_deadlines(conn, self.DUE, today=self.DUE, fetch_docs=boom)
+        self.assertEqual([a.title for a in alerts], ["대응기한 오늘 — 제출·기연 없음 1건"])
+        self.assertIn("KIPRIS 확인 실패", alerts[0].lines[0])
+        self.assertEqual(conn.updates(), [])
+
+    def test_watcher_ext_run_applies_it_and_commits(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "deadline_state.json")
+            dw.save_state(path, {"warn": "2026-11-18", "ext": "2026-11-17"})
+            conn = self._conn([self._row()])
+            conn.commit = MagicMock()
+            w = dw.Watcher(path, lambda: {}, connect=lambda: conn, fetch_docs=lambda a: [_doc("2026-11-16")], fetch_due=lambda a: [])
+            alerts = w.tick(datetime(2026, 11, 18, 17, 1))
+            self.assertIn("의뢰 없이 접수된 기연신청서 반영 1건", [a.title for a in alerts])
+            conn.commit.assert_called()
+            self.assertEqual(dw.load_state(path)["prev"], {"1": ["2026-11-20"]})
+
+
 class TestWatcher(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

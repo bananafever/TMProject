@@ -1683,7 +1683,8 @@ class DeadlineRunner(qtc.QObject):
         super().__init__(parent)
         self.dialog = DeadlineAlertDialog(parent)
         self.watcher = deadline_watch.Watcher(DEADLINE_STATE_FILE, lambda: config.get("deadline_times"),
-                                              sync_factory=action_syncer)
+                                              sync_factory=action_syncer,
+                                              default_months_fn=lambda: config.get("ext_default_months"))
         self._busy = threading.Lock()
         self.alert.connect(self._show)
         self.timer = qtc.QTimer(self)
