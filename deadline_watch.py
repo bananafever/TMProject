@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from typing import Callable, Dict, List, Optional, Tuple
@@ -827,49 +828,46 @@ def is_final_rejection(row: dict) -> bool:
     return bool(_FR_STAGE.search(stage))
 
 
+_PREP_STAGES = ("출원", "심사청구")          # ChekPat casefile/store.py `PREP_STAGES` — 통지서 차수가 아닌 준비 행
+
+
+def is_prep_row(row: dict) -> bool:
+    """준비 행인가(ChekPat `is_prep_stage` 와 같은 판별 + 차수 번호·대응기한·발송일이 모두 없는 행) — 귀속 판단에서 뺀다."""
+    stage = unicodedata.normalize("NFC", str(row.get("stage") or "")).strip()
+    return stage in _PREP_STAGES or (not row.get("round_n") and not row.get("due_date") and not row.get("issuance_date"))
+
+
 def round_siblings(cur, row: dict) -> List[dict]:
-    """같은 출원번호의 모든 차수(후보 아닌 것·닫힌 것 포함)의 발송일·대응기한 — 신청서를 한 차수에만 귀속시키는 데 쓴다. DB 만 읽는다."""
+    """같은 출원번호의 모든 차수(후보 아닌 것·닫힌 것 포함, 준비 행 제외)의 발송일 — 신청서를 한 차수에만 귀속시키는 데 쓴다. DB 만 읽는다."""
     app_no = row.get("app_no")
     if not app_no:
         return []
-    cur.execute("SELECT p.id, p.issuance_date, p.due_date FROM rounds p JOIN cases r ON r.id = p.case_id WHERE r.app_no = %s", (app_no,))
-    return list(cur.fetchall())
+    cur.execute("SELECT p.id, p.issuance_date, p.due_date, p.stage, p.round_n FROM rounds p JOIN cases r ON r.id = p.case_id WHERE r.app_no = %s", (app_no,))
+    return [sib for sib in cur.fetchall() if not is_prep_row(sib)]
 
 
 def attributed_filings(cur, row: dict, docs: List[kipris.Document]):
     """이 차수에 속하는 기간연장신청서 — 접수일 이전(≤)에 발송된 차수 중 **발송일이 가장 늦은 차수 하나**에만 귀속한다
     (같은 출원번호의 R1·R2 가 모두 후보여도 한 서류로 둘 다 올리지 않는다). 돌려주는 값: (이 차수 것, 귀속 불명).
-    발송일을 모르는 차수가 있어 귀속이 모호하면 — 이 차수의 발송일을 모르는데 모르는 차수가 또 있거나, 아는데 발송일 모르는 다른 차수의
-    창(대응기한 4개월 전~4개월 뒤)과 접수일이 겹치면 — 그 접수는 어느 차수에도 귀속하지 않고 「귀속 불명」 으로만 돌려준다."""
+    같은 출원번호에 (준비 행이 아닌) 발송일 모르는 차수가 하나라도 있으면 그 출원번호의 접수는 어느 차수에도 귀속하지 않고 「귀속 불명」 으로만 —
+    부분 귀속(한 차수는 알리고 다른 차수는 올림)은 없다."""
     found = filed_extensions(docs, extension_floor(row))
-    mine = as_date(row.get("issuance_date"))
     if not found:
         return [], []
+    if is_prep_row(row):
+        return [], []                            # 준비 행은 신청서의 귀속 대상이 아니다
     others = [sib for sib in round_siblings(cur, row) if sib.get("id") != row.get("id")]
-    unknown = [sib for sib in others if as_date(sib.get("issuance_date")) is None]
-    if mine is None:
-        if unknown:                              # 발송일 모르는 차수가 둘 이상
-            return [], found
-        return found, []
-    known = [(as_date(sib.get("issuance_date")), sib.get("id")) for sib in others if as_date(sib.get("issuance_date")) is not None]
-    out, unclear = [], []
+    mine = as_date(row.get("issuance_date"))
+    if mine is None or any(as_date(sib.get("issuance_date")) is None for sib in others):
+        return [], found
+    known = [(as_date(sib.get("issuance_date")), sib.get("id")) for sib in others]
+    out = []
     for doc in found:
         received = as_date(doc.receipt_date)
-        if any(_overlaps(sib.get("due_date"), received) for sib in unknown):
-            unclear.append(doc)                  # 모르는 차수와 접수일이 겹친다
-        elif any(d <= received and (d > mine or (d == mine and str(i) > str(row.get("id")))) for d, i in known):
+        if any(d <= received and (d > mine or (d == mine and str(i) > str(row.get("id")))) for d, i in known):
             continue                             # 더 늦게 발송된 차수가 이 접수일 이전에 있다 — 그 차수의 신청서
-        else:
-            out.append(doc)
-    return out, unclear
-
-
-def _overlaps(due, received: Optional[date]) -> bool:
-    """발송일을 모르는 차수의 창[대응기한-4개월, 대응기한+4개월] 안에 접수일이 드는가 — 대응기한도 모르면 겹친다고 본다."""
-    base = as_date(due)
-    if base is None or received is None:
-        return True
-    return base - relativedelta(months=EXT_FLOOR_MONTHS) <= received <= base + relativedelta(months=EXT_FLOOR_MONTHS)
+        out.append(doc)
+    return out, []
 
 
 def raise_due(cur, row: dict, new: date) -> bool:

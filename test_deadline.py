@@ -63,8 +63,8 @@ class FakeConn:
 
 
 def _round(id_, ref="PA-2T8084", stage="의견제출통지서", due_date=date(2026, 10, 24), due_extended=None,
-           ext_status=None, app_no="10-2025-7000694", round_n=2, ext_requested_at=None, ext_months=None):
-    return {"id": id_, "ref": ref, "app_no": app_no, "stage": stage, "round_n": round_n, "due_date": due_date,
+           ext_status=None, app_no="10-2025-7000694", round_n=2, ext_requested_at=None, ext_months=None, issuance_date="2026-08-01", round_kind=None):
+    return {"issuance_date": issuance_date, "round_kind": round_kind, "id": id_, "ref": ref, "app_no": app_no, "stage": stage, "round_n": round_n, "due_date": due_date,
             "due_extended": due_extended, "ext_status": ext_status, "ext_requested_at": ext_requested_at,
             "ext_months": ext_months, "due": due_extended or due_date}
 
@@ -1669,7 +1669,7 @@ class TestUnrequestedExtensions(unittest.TestCase):
     def _row(self, id_=1, **kw):
         extra = {k: kw.pop(k) for k in ("issuance_date", "round_kind") if k in kw}
         row = _round(id_, due_date=kw.pop("due_date", self.DUE), **kw)
-        row.update({"issuance_date": None, "round_kind": None, **extra})
+        row.update(extra)
         return row
 
     def _conn(self, rows):
@@ -1811,7 +1811,7 @@ class TestExtensionFix(unittest.TestCase):
     def _row(self, id_=1, **kw):
         extra = {k: kw.pop(k) for k in ("issuance_date", "round_kind") if k in kw}
         row = _round(id_, due_date=kw.pop("due_date", self.DUE), **kw)
-        row.update({"issuance_date": None, "round_kind": None, **extra})
+        row.update(extra)
         return row
 
     def _conn(self, rows, siblings=(), requested=()):
@@ -1917,7 +1917,7 @@ class TestExtensionFix2(unittest.TestCase):
     def _row(self, id_=1, **kw):
         extra = {k: kw.pop(k) for k in ("issuance_date", "round_kind") if k in kw}
         row = _round(id_, due_date=kw.pop("due_date", date(2026, 11, 20)), **kw)
-        row.update({"issuance_date": None, "round_kind": None, **extra})
+        row.update(extra)
         return row
 
     def _conn(self, rows, siblings=(), requested=()):
@@ -1943,18 +1943,35 @@ class TestExtensionFix2(unittest.TestCase):
         self.assertEqual([u[0] for u in conn.updates()], ["UPDATE rounds SET ext_status = 'unconfirmed' WHERE id = %s"])
         self.assertEqual(alerts[0].title, "기연신청서 제출 확인 안 됨 1건")
 
-    def test_unknown_issuance_makes_attribution_ambiguous_and_only_alerts(self):
+    def test_any_non_prep_round_without_issuance_blocks_the_whole_application_number(self):
+        """12-14 ext_fix3 — 준비 행이 아닌 차수 중 발송일이 없는 것이 하나라도 있으면 그 출원번호의 접수는 어느 차수에도 귀속하지 않는다(부분 귀속 금지)."""
         known = self._row(1, issuance_date="2026-10-01")
-        unknown_sib = {"id": 2, "issuance_date": None, "due_date": "2026-11-25"}        # 접수일이 그 차수의 창과 겹침
-        sibs = [{"id": 1, "issuance_date": "2026-10-01", "due_date": "2026-11-20"}, unknown_sib]
+        far = {"id": 2, "issuance_date": None, "due_date": "2024-01-10", "stage": "의견제출통지서", "round_n": 1}
+        sibs = [{"id": 1, "issuance_date": "2026-10-01", "due_date": "2026-11-20", "stage": "의견제출통지서", "round_n": 2}, far]
         conn = self._conn([known], sibs)
         alerts = dw.unrequested_extensions(conn, self.DAY, fetch_docs=lambda a: [_doc("2026-11-16")], hints={})
         self.assertEqual(conn.updates(), [])
         self.assertEqual([a.title for a in alerts], ["기연신청서 귀속 불명 — 사람이 확인 1건"])
-        far = [sibs[0], {"id": 2, "issuance_date": None, "due_date": "2024-01-10"}]    # 창이 멀면 모호하지 않다
-        conn = self._conn([known], far)
+        other = self._row(2, issuance_date="2026-11-10", due_date=date(2026, 11, 21), round_n=3)       # 두 후보 중 하나만 올리는 부분 귀속도 없다
+        sibs2 = [sibs[0], {"id": 2, "issuance_date": "2026-11-10", "due_date": "2026-11-21", "stage": "의견제출통지서", "round_n": 3},
+                 {"id": 3, "issuance_date": None, "due_date": "2026-01-01", "stage": "의견제출통지서", "round_n": 1}]
+        conn = self._conn([known, other], sibs2)
         dw.unrequested_extensions(conn, self.DAY, fetch_docs=lambda a: [_doc("2026-11-16")], hints={})
-        self.assertEqual(len(conn.updates()), 1)
+        self.assertEqual(conn.updates(), [])
+
+    def test_prep_rows_are_not_attribution_candidates_nor_unknown_rounds(self):
+        known = self._row(1, issuance_date="2026-10-01")
+        base = {"id": 1, "issuance_date": "2026-10-01", "due_date": "2026-11-20", "stage": "의견제출통지서", "round_n": 2}
+        for prep in ({"id": 2, "issuance_date": None, "due_date": None, "stage": "출원", "round_n": 1},
+                     {"id": 2, "issuance_date": None, "due_date": None, "stage": "심사청구", "round_n": None},
+                     {"id": 2, "issuance_date": None, "due_date": None, "stage": "", "round_n": None},
+                     {"id": 2, "issuance_date": "2026-11-10", "due_date": None, "stage": "출원", "round_n": 1}):   # 준비 행은 발송일이 있어도 귀속 후보가 아니다
+            conn = self._conn([known], [base, prep])
+            dw.unrequested_extensions(conn, self.DAY, fetch_docs=lambda a: [_doc("2026-11-16")], hints={})
+            self.assertEqual(len(conn.updates()), 1, prep)
+        self.assertTrue(dw.is_prep_row({"stage": "출원"}))
+        self.assertTrue(dw.is_prep_row({"stage": " 심사청구 "}))
+        self.assertFalse(dw.is_prep_row({"stage": "의견제출통지서", "round_n": 1, "due_date": "2026-01-01"}))
 
     def test_two_rounds_without_issuance_date_attribute_to_neither(self):
         a = self._row(1)
