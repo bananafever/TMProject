@@ -261,8 +261,8 @@ class TestCheckExtensions(unittest.TestCase):
         self.assertEqual(calls, ["10-2024-0000001", "10-2024-0000002", "10-2024-0000003"])
         ups = conn.updates()
         self.assertEqual(ups[0], ("UPDATE rounds SET ext_status = 'unconfirmed' WHERE id = %s", (7,)))
-        self.assertEqual(ups[1], ("UPDATE rounds SET due_extended = %s, ext_status = %s WHERE id = %s",
-                                  ("2026-11-30", None, 8)))
+        self.assertEqual(ups[1][1], ("2026-11-30", None, 8))
+        self.assertIn("p.closed_date IS NULL", ups[1][0])
         self.assertEqual(ups[2][1], ("2026-11-30", "confirmed", 9))
         self.assertEqual(len(ups), 3)
         drift_sql, drift_params = conn.executed[2]
@@ -1908,6 +1908,79 @@ class TestExtensionFix(unittest.TestCase):
             self.assertFalse(dw.is_final_rejection({"stage": stage}), stage)
         self.assertTrue(dw.is_final_rejection({"stage": "x", "round_kind": "Reexam"}))
         self.assertFalse(dw.is_final_rejection({"stage": "거절결정서", "round_kind": "OA"}))
+
+
+class TestExtensionFix2(unittest.TestCase):
+    """12-14 ext_fix2 — 귀속 0건이면 올리지 않음(최소 1건 보정 제거), 발송일 모르는 차수는 귀속 불명, 17시 KIPRIS 기한 보정도 종결 신호."""
+    DAY = date(2026, 11, 18)
+
+    def _row(self, id_=1, **kw):
+        extra = {k: kw.pop(k) for k in ("issuance_date", "round_kind") if k in kw}
+        row = _round(id_, due_date=kw.pop("due_date", date(2026, 11, 20)), **kw)
+        row.update({"issuance_date": None, "round_kind": None, **extra})
+        return row
+
+    def _conn(self, rows, siblings=(), requested=()):
+        def respond(sql, params):
+            if sql.startswith("SELECT p.id, p.issuance_date"):
+                return list(siblings)
+            if "ext_status IN ('requested', 'unconfirmed')" in sql:
+                return list(requested)
+            return list(rows) if "ext_status IN ('', 'confirmed')" in sql else []
+        return FakeConn(respond)
+
+    LATER = [{"id": 1, "issuance_date": "2026-10-01", "due_date": "2026-11-20"}, {"id": 2, "issuance_date": "2026-11-10", "due_date": "2026-12-20"}]
+
+    def test_filing_belonging_to_a_later_round_raises_nothing_in_either_path(self):
+        r1 = self._row(1, issuance_date="2026-10-01")
+        conn = self._conn([r1], self.LATER)
+        alerts = dw.unrequested_extensions(conn, self.DAY, fetch_docs=lambda a: [_doc("2026-11-16")], hints={})
+        self.assertEqual((conn.updates(), alerts), ([], []))
+        asked = self._row(1, issuance_date="2026-10-01", ext_status="requested", ext_months=1, ext_requested_at=datetime(2026, 11, 16, 9, 0))
+        conn = self._conn([], self.LATER, requested=[asked])
+        alerts = dw.check_extensions(conn, self.DAY, fetch_docs=lambda a: [_doc("2026-11-16")], hints={}, drift=False)
+        self.assertEqual([u for u in conn.updates() if "due_extended" in u[0]], [])
+        self.assertEqual([u[0] for u in conn.updates()], ["UPDATE rounds SET ext_status = 'unconfirmed' WHERE id = %s"])
+        self.assertEqual(alerts[0].title, "기연신청서 제출 확인 안 됨 1건")
+
+    def test_unknown_issuance_makes_attribution_ambiguous_and_only_alerts(self):
+        known = self._row(1, issuance_date="2026-10-01")
+        unknown_sib = {"id": 2, "issuance_date": None, "due_date": "2026-11-25"}        # 접수일이 그 차수의 창과 겹침
+        sibs = [{"id": 1, "issuance_date": "2026-10-01", "due_date": "2026-11-20"}, unknown_sib]
+        conn = self._conn([known], sibs)
+        alerts = dw.unrequested_extensions(conn, self.DAY, fetch_docs=lambda a: [_doc("2026-11-16")], hints={})
+        self.assertEqual(conn.updates(), [])
+        self.assertEqual([a.title for a in alerts], ["기연신청서 귀속 불명 — 사람이 확인 1건"])
+        far = [sibs[0], {"id": 2, "issuance_date": None, "due_date": "2024-01-10"}]    # 창이 멀면 모호하지 않다
+        conn = self._conn([known], far)
+        dw.unrequested_extensions(conn, self.DAY, fetch_docs=lambda a: [_doc("2026-11-16")], hints={})
+        self.assertEqual(len(conn.updates()), 1)
+
+    def test_two_rounds_without_issuance_date_attribute_to_neither(self):
+        a = self._row(1)
+        sibs = [{"id": 1, "issuance_date": None, "due_date": "2026-11-20"}, {"id": 2, "issuance_date": None, "due_date": "2026-11-21"}]
+        conn = self._conn([a], sibs)
+        alerts = dw.unrequested_extensions(conn, self.DAY, fetch_docs=lambda x: [_doc("2026-11-16")], hints={})
+        self.assertEqual(conn.updates(), [])
+        self.assertIn("귀속 불명", alerts[0].title)
+        asked = self._row(1, ext_status="requested", ext_months=1, ext_requested_at=datetime(2026, 11, 16, 9, 0))
+        conn = self._conn([], sibs, requested=[asked])
+        alerts = dw.check_extensions(conn, self.DAY, fetch_docs=lambda x: [_doc("2026-11-16")], hints={}, drift=False)
+        self.assertEqual([u for u in conn.updates() if "due_extended" in u[0]], [])
+        self.assertIn("귀속 불명", alerts[0].lines[0])
+
+    def test_drift_correction_requires_every_closing_signal_and_skips_when_closed_meanwhile(self):
+        row = self._row(9, due_date=date(2026, 11, 20))
+        conn = FakeConn(lambda sql, p: [row] if "<> 'requested'" in sql else [])
+        dw.check_extensions(conn, self.DAY, fetch_due=lambda a: [_notice("2026-12-20")], hints={}, drift=True)
+        select = next(sql for sql, _p in conn.executed if "<> 'requested'" in sql)
+        self.assertIn("p.closed_date IS NULL", select)
+        self.assertIn("p.closed_date IS NULL", conn.updates()[0][0])
+        conn = FakeConn(lambda sql, p: [row] if "<> 'requested'" in sql else [])
+        conn.update_rowcount = 0                                                    # 읽은 뒤 닫혔다
+        hints = {}
+        alerts = dw.check_extensions(conn, self.DAY, fetch_due=lambda a: [_notice("2026-12-20")], hints=hints, drift=True)
+        self.assertEqual((hints, alerts), ({}, []))
 
 
 class TestWatcher(unittest.TestCase):
