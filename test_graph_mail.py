@@ -534,6 +534,14 @@ class TestMainGraph(unittest.TestCase):
         with self.assertRaises(G.LoginRequired):
             client.get("/me")
 
+    def test_msal_app_gets_a_request_timeout(self):
+        """토큰 갱신 요청에 한도를 둔다 — 없으면 로그인 서버가 안 답할 때 「Read timed out (read timeout=None)」 로 끝없이 기다렸다."""
+        import msal
+        with patch.object(msal, "PublicClientApplication") as pca, patch.object(G, "_token_cache", return_value=None):
+            G.Auth("c", "t")
+        self.assertEqual(pca.call_args.kwargs.get("timeout"), G.TOKEN_TIMEOUT)
+        self.assertGreater(G.TOKEN_TIMEOUT, 0)
+
     def test_catch_up_without_mailbox_skips_scan(self):
         with patch.object(main, "retry_pending", return_value=[]), \
                 patch.object(main.naver_cal, "Session"), \

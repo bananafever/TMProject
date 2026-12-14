@@ -37,6 +37,7 @@ from typing import Callable, Dict, Iterable, List, Optional
 GRAPH = "https://graph.microsoft.com/v1.0"
 SCOPES = ["Mail.Read", "User.Read"]
 TIMEOUT = 20
+TOKEN_TIMEOUT = 30                                   # MSAL 토큰 요청(로그인 서버) 한 번의 한도(초)
 RETRIES = 4
 TRANSLATE_BATCH = 1000                                  # translateExchangeIds 한 번에 넣을 수 있는 수
 LIST_FIELDS = "id,subject,from,toRecipients,ccRecipients,receivedDateTime,createdDateTime,hasAttachments,parentFolderId"
@@ -139,8 +140,9 @@ class Auth:
             raise LoginRequired("graph_client_id·graph_tenant_id 가 설정에 없습니다.")
         if app is None:
             import msal
+            # timeout: 토큰 갱신 요청이 끝없이 기다리지 않게(기본은 없음 — 「Read timed out (read timeout=None)」 로 멈췄다)
             app = msal.PublicClientApplication(client_id, authority=f"https://login.microsoftonline.com/{tenant_id}",
-                                               token_cache=_token_cache(cache_path()))
+                                               token_cache=_token_cache(cache_path()), timeout=TOKEN_TIMEOUT)
         self.app = app
 
     def token(self, force_refresh=False) -> str:
