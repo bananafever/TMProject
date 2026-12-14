@@ -939,9 +939,11 @@ def check_extensions(conn, day: date, fetch_docs=kipris.fetch_documents, fetch_d
     confirmed, unconfirmed, failed, drifted, corrected = [], [], [], [], []
     with conn.cursor() as cur:
         cur.execute(f"SELECT {_ROUND_COLS} FROM rounds p JOIN cases r ON r.id = p.case_id"
-                    " WHERE p.ext_status IN ('requested', 'unconfirmed') AND DATE(p.ext_requested_at) BETWEEN %s AND %s"
+                    " WHERE p.ext_status IN ('requested', 'unconfirmed') AND (DATE(p.ext_requested_at) BETWEEN %s AND %s"
+                    f" OR ({_OPEN_STRICT} AND COALESCE(p.due_extended, p.due_date) BETWEEN %s AND %s))"    # 일찍 의뢰했어도 기한이 다가오면 다시 본다
                     " ORDER BY r.ref, p.round_n",
-                    ((day - timedelta(days=EXT_LOOKBACK_DAYS)).isoformat(), day.isoformat()))
+                    ((day - timedelta(days=EXT_LOOKBACK_DAYS)).isoformat(), day.isoformat(),
+                     (day - timedelta(days=EXT_LOOKBACK_DAYS)).isoformat(), (day + timedelta(days=UNCONFIRMED_ALERT_DAYS)).isoformat()))
         requested = cur.fetchall()
         for row in requested:
             label, current = round_label(row), as_date(row.get("due"))

@@ -161,7 +161,7 @@ class TestCheckExtensions(unittest.TestCase):
         sql, params = conn.executed[0]
         self.assertIn("DATE(p.ext_requested_at) BETWEEN %s AND %s", sql)
         self.assertIn("p.ext_months", sql)
-        self.assertEqual(params, ("2026-10-16", "2026-10-23"))
+        self.assertEqual(params, ("2026-10-16", "2026-10-23", "2026-10-16", "2026-10-26"))
 
     def test_extension_check_never_queries_tasks_or_touches_calendar(self):
         """x1 삭제 ③ — 연장 확인은 일정도 할 일 표도 건드리지 않는다(DB 와 힌트만)."""
@@ -221,6 +221,55 @@ class TestCheckExtensions(unittest.TestCase):
             self.assertEqual(len(alerts) == 1, alerted, delta)
             self.assertEqual(any(r.levelname == "WARNING" for r in cm.records), alerted, delta)
             self.assertEqual(conn.updates(), [("UPDATE rounds SET ext_status = 'unconfirmed' WHERE id = %s", (7,))], delta)
+
+    def _windowed(self, rows):
+        """SELECT 의 두 창(의뢰일 / 기한+열림)을 파이썬으로 흉내 내는 가짜 — 창 조건이 SQL 에 실제로 있어야 통과한다."""
+        def respond(sql, params):
+            if "FROM instructions" in sql:
+                return []
+            if "ext_status IN ('requested', 'unconfirmed')" not in sql:
+                return []
+            a, b, c, d = params
+            out = []
+            for r in rows:
+                asked = r["ext_requested_at"].date().isoformat() if r["ext_requested_at"] else None
+                due = r["due"].isoformat() if r["due"] else None
+                closed = r.get("status") in dw.CLOSED_STATUSES or r.get("closed_date")
+                if (asked and a <= asked <= b) or (not closed and due and c <= due <= d):
+                    out.append(r)
+            return out
+        return FakeConn(respond)
+
+    def test_early_request_is_looked_up_by_due_window(self):
+        """12-14 — 의뢰가 14일 전이어도 기한 창 안이면 조회: 4일 남음→조용, 3일·0일·지남(7일)→알림, 8일 지남→조회 안 함."""
+        day, asked = date(2026, 10, 23), datetime(2026, 10, 9, 9, 0)
+        calls = []
+        for delta, looked, alerted in ((4, False, False), (3, True, True), (0, True, True), (-7, True, True), (-8, False, False)):
+            row = _round(7, due_date=day + timedelta(days=delta), ext_status="requested", ext_requested_at=asked, ext_months=1)
+            conn = self._windowed([row])
+            calls.clear()
+            alerts = dw.check_extensions(conn, day, fetch_docs=lambda app: calls.append(app) or [], hints=None, drift=False)
+            self.assertEqual(bool(calls), looked, delta)
+            self.assertEqual(len(alerts) == 1, alerted, delta)
+        row = _round(7, due_date=day + timedelta(days=4), ext_status="requested", ext_requested_at=asked, ext_months=1)
+        conn = self._windowed([row])
+        with self.assertLogs(level="INFO") as cm:
+            self.assertEqual(dw.check_extensions(conn, day, fetch_docs=lambda app: [], hints=None, drift=False), [])
+        self.assertFalse(any(r.levelname == "WARNING" for r in cm.records))
+
+    def test_closed_rounds_not_looked_up_by_due_window(self):
+        day, asked = date(2026, 10, 23), datetime(2026, 10, 9, 9, 0)
+        for extra in ({"status": "completed"}, {"status": "abandoned"}, {"closed_date": date(2026, 10, 20)}):
+            row = dict(_round(7, due_date=day, ext_status="unconfirmed", ext_requested_at=asked), **extra)
+            calls = []
+            alerts = dw.check_extensions(self._windowed([row]), day, fetch_docs=lambda app: calls.append(app) or [], hints=None, drift=False)
+            self.assertEqual((calls, alerts), ([], []), extra)
+
+    def test_select_has_no_duplicate_when_both_windows_match(self):
+        day = date(2026, 10, 23)
+        row = _round(7, due_date=day, ext_status="requested", ext_requested_at=datetime(2026, 10, 22, 9, 0), ext_months=1)
+        alerts = dw.check_extensions(self._windowed([row]), day, fetch_docs=lambda app: [], hints=None, drift=False)
+        self.assertEqual(len(alerts[0].lines), 1)
 
     def test_quiet_unconfirmed_still_raises_when_filing_appears(self):
         """조용히 둔 unconfirmed 도 신청서가 나중에 보이면 기존대로 올린다."""
