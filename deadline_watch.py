@@ -42,6 +42,7 @@ UNREQ_BEHIND_DAYS, UNREQ_AHEAD_DAYS = 2, 3   # 의뢰 없이 낸 기연신청서
 EXT_FLOOR_MONTHS = 4                 # 이전 차수의 신청서를 빼는 하한 — 대응기한보다 이만큼 앞서 접수한 것부터
 FR_DAY_STEP, FR_MAX_EXTENSIONS = 30, 2   # 거절결정·재심사 거절결정은 30일 단위 최대 2회(ChekPat extension_check 와 같다)
 DEFAULT_EXT_MONTHS = 1               # 월수를 모를 때 가정(설정 ext_default_months)
+UNCONFIRMED_ALERT_DAYS = 3           # 기연 의뢰 후 신청서가 안 보여도 기한까지 이 날수 이하일 때만 알림
 DRIFT_BEHIND_DAYS = 7                #   (기한 당일 기연 → KIPRIS 반영은 하루 이틀 늦다)
 CLOSED_STATUSES = ("completed", "allowed", "abandoned")
 LATE_PREFIX = "늦은 알림"
@@ -954,6 +955,9 @@ def check_extensions(conn, day: date, fetch_docs=kipris.fetch_documents, fetch_d
             if not filed:
                 if row.get("ext_status") != "unconfirmed":
                     cur.execute("UPDATE rounds SET ext_status = 'unconfirmed' WHERE id = %s", (row["id"],))
+                if current is not None and (current - day).days > UNCONFIRMED_ALERT_DAYS:    # 기한이 한참 남았으면 알리지 않음(상태·재확인은 그대로)
+                    logging.info(f"기연신청서 제출 확인 안 됨(기한 {current}, 아직 알리지 않음): {label}")
+                    continue
                 logging.warning(f"기연신청서 제출 확인 안 됨: {label} — {since} 이후 접수된 기간연장신청서 없음")
                 unconfirmed.append(f"{label} — {since} 이후 낸 기간연장신청서가 KIPRIS 에 없음")
                 continue

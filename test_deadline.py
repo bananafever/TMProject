@@ -189,7 +189,7 @@ class TestCheckExtensions(unittest.TestCase):
 
     def test_not_filed_is_unconfirmed(self):
         """요청일 전의 연장신청서·연장승인서는 이번 기연이 아니다"""
-        conn = self._conn([self._asked(ext_months=1)])
+        conn = self._conn([self._asked(ext_months=1, due_date=date(2026, 10, 26))])      # 기한 3일 남음 — 알림 대상
         docs = [_doc("2026-10-20"), _doc("2026-10-23", name="법정기간연장승인서", status="발송처리완료")]
         alerts = dw.check_extensions(conn, self.DAY, fetch_docs=lambda app: docs, hints={}, drift=False)
         self.assertEqual(conn.updates(), [("UPDATE rounds SET ext_status = 'unconfirmed' WHERE id = %s", (7,))])
@@ -204,10 +204,31 @@ class TestCheckExtensions(unittest.TestCase):
                                      hints=None, drift=False)
         self.assertEqual(conn.updates()[0][1][:2], ("2027-01-23", 7))
         self.assertEqual(alerts[0].title, "기연신청서 제출 확인 1건")
+        row["due"] = row["due_date"] = date(2026, 10, 26)
         conn = self._conn([row])
         alerts = dw.check_extensions(conn, date(2026, 10, 24), fetch_docs=lambda app: [], hints=None, drift=False)
         self.assertEqual(conn.updates(), [])
         self.assertEqual(alerts[0].title, "기연신청서 제출 확인 안 됨 1건")
+
+    def test_unconfirmed_alert_only_when_due_within_3_days(self):
+        """12-14 — 기한이 3일 넘게 남았으면 알림·WARNING 없이 INFO 만(상태 전이는 그대로), 3일·0일·지남·기한 없음은 알린다."""
+        day = date(2026, 10, 23)
+        for delta, alerted in ((4, False), (3, True), (0, True), (-5, True), (None, True)):
+            due = None if delta is None else day + timedelta(days=delta)
+            conn = self._conn([self._asked(due_date=due, ext_months=1)])
+            with self.assertLogs(level="INFO") as cm:
+                alerts = dw.check_extensions(conn, day, fetch_docs=lambda app: [], hints=None, drift=False)
+            self.assertEqual(len(alerts) == 1, alerted, delta)
+            self.assertEqual(any(r.levelname == "WARNING" for r in cm.records), alerted, delta)
+            self.assertEqual(conn.updates(), [("UPDATE rounds SET ext_status = 'unconfirmed' WHERE id = %s", (7,))], delta)
+
+    def test_quiet_unconfirmed_still_raises_when_filing_appears(self):
+        """조용히 둔 unconfirmed 도 신청서가 나중에 보이면 기존대로 올린다."""
+        row = self._asked(ext_status="unconfirmed", ext_months=1, due_date=date(2026, 11, 23))
+        conn = self._conn([row])
+        alerts = dw.check_extensions(conn, self.DAY, fetch_docs=lambda app: [_doc("2026-10-23")], hints=None, drift=False)
+        self.assertEqual(conn.updates()[0][1][:2], ("2026-12-23", 7))
+        self.assertEqual(alerts[0].title, "기연신청서 제출 확인 1건")
 
     def test_months_unknown_assumes_default_and_says_so(self):
         """12-14 ext_fix — 월수를 모르면 기본 1개월을 가정해(절대 재계산) 올리고 알림에 가정이라고 적는다."""
