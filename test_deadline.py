@@ -1254,7 +1254,7 @@ class TestWorkflowCalendars(unittest.TestCase):
         """fix12 구조 — apply 는 닫힌 차수 목록·파일명 날짜 없이는 오류, 모든 apply 호출이 둘을 명시해 넘긴다."""
         import inspect, re as _re
         src = inspect.getsource(dw.align_action_event)
-        self.assertIn("def apply(subject, cur, dest, *, fday, closed):", src)
+        self.assertIn("def apply(subject, cur, dest, *, fday, closed, keep_day=False):", src)
         self.assertIn('raise ValueError("apply:', src)
         calls = _re.findall(r"\bapply\((?!subject, cur, dest)[^\n]*", src)
         self.assertTrue(calls)
@@ -1634,6 +1634,34 @@ class TestWorkflowCalendars(unittest.TestCase):
                 rows.append(_round(2, round_n=1, due_date=date(2026, 12, 17)))        # 다른 열린 차수의 날짜(해시 날짜와 겹침)
             self._sync2(cal, rows, {"1": "2026-12-17"}, res)
             self.assertEqual((cal.moves, cal.xmoves), ([], []), kind)
+
+    def _complete_case(self, closed=()):
+        """미리 고친 일정(해시 12-17·실제 01-16) + 저장 주소 + 할 일 완료 → 목표 Complete(날짜 유지)."""
+        cal, mine = self._case()
+        res = {"1": {"cal": D, "name": cal.name_for(D, SUBJ, self.H), "fday": "2026-12-17"}}
+        syncer = lambda row, olds, want, others=(), rec=None, closed=(), own=None: dw.align_action_event(
+            cal, NAMES, [SUBJ], olds, want, others, rec, closed, own)
+        out = dw.sync_calendar(conn_for([mine], [_task(1, "done")], closed), self.DAY, {"1": "2026-12-17"}, syncer, {}, None, None, res)
+        return cal, out
+
+    def test_saved_address_complete_move_keeps_real_date(self):
+        """x1b MAJOR 1 — Complete 로 옮길 때(날짜 유지) 저장 주소가 있어도 실제 날짜(01-16)를 12-17 로 되돌리지 않고 MOVE 만 한다."""
+        cal, _out = self._complete_case()
+        self.assertEqual(cal.puts, [])
+        self.assertEqual(cal.cals[dw.CAL_COMPLETE], {(SUBJ, self.EXT)})
+
+    def test_saved_address_destination_in_closed_round_stops_before_writing(self):
+        """x1b MAJOR 2 — 같은 제목군 닫힌 차수의 자리가 목적지면 저장 주소 경로도 쓰기 전에 closed 로 멈춘다."""
+        cal, mine = self._case()
+        res = {"1": {"cal": D, "name": cal.name_for(D, SUBJ, self.H), "fday": "2026-12-17"}}
+        closed_row = _round(9, round_n=1, due_date=self.INTERNAL2, ext_status=None)
+        closed_row["status"] = "completed"
+        syncer = lambda row, olds, want, others=(), rec=None, closed=(), own=None: dw.align_action_event(
+            cal, NAMES, [SUBJ], olds, want, others, rec, closed, own)
+        alerts, _s, _q, _c = dw.sync_calendar(conn_for([mine], [_task(1, "todo", self.INTERNAL2)], [closed_row]), self.DAY,
+                                              {"1": "2026-12-17"}, syncer, {}, None, None, res)
+        self.assertEqual((cal.moves, cal.xmoves, cal.puts), ([], [], []))
+        self.assertEqual(cal.cals[D], {(SUBJ, self.EXT)})
 
     def test_recorded_address_with_changed_summary_or_date_is_left_alone(self):
         for change in ({"subject": "다른 제목"}, {"day": date(2027, 5, 5)}):

@@ -360,7 +360,7 @@ def align_action_event(session, names: Dict[str, str], subjects: List[str], olds
                     return True
         return False
 
-    def apply(subject, cur, dest, *, fday, closed):
+    def apply(subject, cur, dest, *, fday, closed, keep_day=False):
         """기록된 주소의 일정을 cur → dest 로: 날짜(제자리 PUT + If-Match) 다음 캘린더(MOVE). 쓰기 전에 제목·날짜를 읽어 확인한다."""
         if fday is None or closed is None:       # 닫힌 차수 판정에 필요한 값을 못 받은 호출은 조용히 통과시키지 않는다
             raise ValueError("apply: 닫힌 차수 목록·파일명 날짜 없이는 일정을 고칠 수 없습니다.")
@@ -398,7 +398,9 @@ def align_action_event(session, names: Dict[str, str], subjects: List[str], olds
             return "changed", f"기록한 일정({show(cur)})이 종일 일정이 아니어서 날짜를 고치지 않음 — 건드리지 않음", None
         if start != cur[1] and start != dest[1] and not own_ok(start, fday, cur[0], rec["name"]):     # 기록한 날짜도 이번에 쓰려던 날짜도 아니다(이 차수의 알려진 날짜도 아니다) — 사용자가 손댔다
             return "changed", f"기록한 일정({show(cur)})의 날짜가 {start} 로 바뀌어 있음 — 건드리지 않음", None
-        if closed_conflict(cur, fday) or closed_conflict((cur[0], start), fday):
+        if keep_day:                             # 목표 날짜 없음(날짜 유지) — 목적지는 기록상 날짜가 아니라 일정의 실제 날짜(주소 없는 경로와 같다)
+            dest = (dest[0], start)
+        if closed_conflict(cur, fday) or closed_conflict((cur[0], start), fday) or closed_conflict(dest, fday):      # 목적지가 닫힌 차수 자리여도 쓰기 전에 멈춘다
             # 어떤 경로로 찾았든 항상 — 기록(파일명) 날짜·본문 날짜 어느 쪽이든 닫힌 차수 자리면 중단
             return "closed", _closed_text(show(cur, subject)), None
         if start != cur[1]:
@@ -440,7 +442,7 @@ def align_action_event(session, names: Dict[str, str], subjects: List[str], olds
 
     if rec.get("cal") and rec.get("name") and rec.get("day") and as_date(rec.get("fday")):      # 기록한 주소(파일명 날짜 포함)
         subject = subjects[0] if subjects else ""
-        got = apply(subject, (rec["cal"], rec["day"]), (cal_t, day_t or rec["day"]), fday=as_date(rec["fday"]), closed=closed)
+        got = apply(subject, (rec["cal"], rec["day"]), (cal_t, day_t or rec["day"]), fday=as_date(rec["fday"]), closed=closed, keep_day=day_t is None)
         if got:
             return got
         rec.clear()                              # 기록한 일정이 없어졌다 — 처음 찾기로
