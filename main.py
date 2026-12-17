@@ -1986,7 +1986,7 @@ class MainWin(qtw.QWidget):
         self._update_tip()
 
         # 2. Search 탭 — Graph 로 메일 찾기(mail_search_page)
-        self.tab_search = mail_search_page.MailSearchPage(search_mailbox)
+        self.tab_search = mail_search_page.MailSearchPage(search_mailbox, translate_model=lambda: config.get("translate_model", ""))
 
         # 3. History 탭 생성
         self.tab_history = qtw.QWidget()

@@ -19,6 +19,7 @@ from PySide6 import QtGui as qtg
 from PySide6 import QtWidgets as qtw
 
 import graph_mail
+import ja_translate
 
 PERIODS = [("전체 기간", None), ("최근 1개월", relativedelta(months=1)), ("최근 6개월", relativedelta(months=6)),
            ("최근 1년", relativedelta(years=1)), ("최근 3년", relativedelta(years=3))]
@@ -52,6 +53,12 @@ def format_mail_date(dt) -> str:
     if dt.year == today.year:
         return dt.strftime("%m-%d %H:%M")
     return dt.strftime("%Y-%m-%d")
+
+
+def translation_text(html: str) -> str:
+    """번역용 본문 — `graph_mail.html_text` 는 문단 사이 빈 줄을 지우므로(Outlook 의 빈 `<p>&nbsp;</p>`) 줄마다 한 문단으로 보아 나란히 보기가 줄 단위로 정렬되게 한다."""
+    lines = [ln for ln in graph_mail.html_text(html).split("\n") if ln.strip()]
+    return "\n\n".join(lines)
 
 
 def size_text(size: int) -> str:
@@ -124,9 +131,12 @@ class MailSearchPage(qtw.QWidget):
     preview_ready = qtc.Signal(object, str, object)
     saved = qtc.Signal(str)
 
-    def __init__(self, get_mailbox, parent=None):
+    def __init__(self, get_mailbox, parent=None, translate_model=lambda: ""):
         super().__init__(parent)
         self.get_mailbox = get_mailbox
+        self._translate_model = translate_model
+        self.translate = None                           # 일본어 번역 화면 — 맥에서만 만든다(Windows 는 없음)
+        self._plain = (None, "")
         self._busy = False
         self._folders_loaded = False
         self._current = None
@@ -298,6 +308,7 @@ class MailSearchPage(qtw.QWidget):
         top.addWidget(self.save_attach_btn)
         top.addWidget(self.save_eml_btn)
         box.addLayout(top)
+        self._top = top
 
         # 메타 정보 (보낸이, 수신일시, 폴더 등)
         self.pv_meta = qtw.QLabel("")
@@ -324,9 +335,19 @@ class MailSearchPage(qtw.QWidget):
         self._clear_preview()
 
         splitter.addWidget(self.preview)
-        splitter.setSizes([380, 360])
-        splitter.setStretchFactor(0, 1)
-        splitter.setStretchFactor(1, 1)
+        if ja_translate.supported():                                   # macOS 에서만 — Windows 에는 단추도 코드 경로도 없다
+            import mail_translate_ui
+            self.translate = mail_translate_ui.TranslateUi(self, self._translate_model, top, box, splitter, self.table_frame,
+                                                           self.pv_body, self.preview)
+            splitter.setSizes([0, 380, 360])
+            splitter.setStretchFactor(0, 0)
+            splitter.setStretchFactor(1, 1)
+            splitter.setStretchFactor(2, 1)
+        else:
+            splitter.setSizes([380, 360])
+            splitter.setStretchFactor(0, 1)
+            splitter.setStretchFactor(1, 1)
+        self.splitter = splitter
 
         layout.addWidget(splitter, 1)
 
@@ -476,6 +497,8 @@ class MailSearchPage(qtw.QWidget):
 
     def _clear_preview(self, title="메일을 선택하면 여기에 표시됩니다"):
         self._current, self._attachments = None, None
+        if self.translate is not None:
+            self.translate.on_select()
         self.pv_subject.setText(title)
         self.pv_meta.setText("")
         self.pv_files.setText("")
@@ -496,6 +519,9 @@ class MailSearchPage(qtw.QWidget):
         if message is self._current:
             return
         self._current, self._attachments = message, None
+        if self.translate is not None:
+            self.translate.on_select()
+            self._plain = (None, "")
         stamp = message.ReceivedTime
         received = f"{stamp:%Y-%m-%d} ({'월화수목금토일'[stamp.weekday()]}) {stamp:%H:%M}" if stamp else ""
         path = self.get_mailbox().folder_path(message.parent_folder_id)
@@ -524,6 +550,8 @@ class MailSearchPage(qtw.QWidget):
             try:
                 html = message.HTMLBody
                 body = html or message.Body
+                if self.translate is not None:
+                    self._plain = (message, translation_text(html) if html else body)     # 번역용 본문(HTML→글)
                 attachments = message.attachment_list()
                 self.preview_ready.emit(message, body if html else "<pre style='white-space:pre-wrap'>"
                                         + escape(body) + "</pre>", attachments)
@@ -547,6 +575,8 @@ class MailSearchPage(qtw.QWidget):
             self.pv_files.setText("")
             self.pv_files.setVisible(False)
         self._set_buttons(True)
+        if self.translate is not None and self._plain[0] is message:
+            self.translate.offer(message, self._plain[1])
 
     # ── 저장 ──
 
