@@ -151,6 +151,7 @@ class TranslateUi(qtc.QObject):
         self.finished.connect(self._on_finished)
         preview.installEventFilter(self)
         page.installEventFilter(self)
+        self._top = None
 
     # ── 메일이 바뀔 때 ──
 
@@ -162,6 +163,7 @@ class TranslateUi(qtc.QObject):
 
     def offer(self, message, text: str):
         """본문을 받았다 — 일본어면 단추를 세운다(자동 번역 없음). 이 PC 의 Ollama·모델은 뒤 스레드에서 확인."""
+        self._watch_top()
         self._mail, self._text = message, text
         if not ja_translate.is_japanese(text):
             self.button.setVisible(False)
@@ -363,7 +365,20 @@ class TranslateUi(qtc.QObject):
         else:
             self.check_label.setText("")
 
+    def _watch_top(self):
+        """상위(메인) 창을 지켜본다 — 실제 TM 의 닫기는 메인 창 숨김이다. 페이지가 창에 붙은 뒤에야 알 수 있어 그때그때 건다."""
+        top = self.page.window()
+        if top is not None and top is not self._top:
+            if self._top is not None:
+                self._top.removeEventFilter(self)
+            self._top = top
+            top.installEventFilter(self)
+
     def eventFilter(self, obj, event):
+        if event.type() in (qtc.QEvent.ParentChange, qtc.QEvent.Show) and obj is self.page:
+            self._watch_top()
+        if obj is self._top and event.type() in (qtc.QEvent.Close, qtc.QEvent.Hide):
+            self.close_view()                    # 메인 창을 닫거나(=숨김) 숨길 때도 같다
         if obj in (self.preview, self.page) and event.type() == qtc.QEvent.Close:
             self.close_view()                    # 미리보기 창을 닫으면 세대도 올려 대기 중 청크 호출을 멈추고 결과를 버린다
         if obj is self.preview and event.type() == qtc.QEvent.Resize and self._tr is not None and self._mode == "side":

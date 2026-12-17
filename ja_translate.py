@@ -318,16 +318,47 @@ def facts(src: str) -> List[Tuple[str, str]]:
         out.append(("num", m.group(0).replace(",", "")))
     seen, uniq = set(), []
     for k, v in out:                                        # 같은 값은 한 번만 — 있고 없고만 본다
-        if (k, v.casefold()) not in seen:
-            seen.add((k, v.casefold()))
+        key = (k, v if k == "url" else v.casefold())             # URL 은 대소문자를 구분한다
+        if key not in seen:
+            seen.add(key)
             uniq.append((k, v))
     return uniq
 
 
+_HAN_KANA = "\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f"
+_R = re.compile("[%s]+" % _HAN_KANA)
+
+
+def _url_tails(src: str) -> dict:
+    """원문 URL(P) → 그 바로 뒤에 붙은 한자·가나 연속(R) 집합. R 이 있으면 「경로의 일부」인지 「일본어 조사」인지 알 수 없다."""
+    text = _norm(src)
+    out: dict = {}
+    for m in _URL.finditer(text):
+        p = _strip_tail(m.group(0))
+        r = _R.match(text, m.end())
+        out.setdefault(p, set()).add(r.group(0) if r and p == m.group(0) else "")
+    return out
+
+
+def _url_ok(p: str, rs: set, dst: str) -> bool:
+    """번역문에 P 가 그대로(대소문자·포트 포함) 있고, 그 뒤가 경계이거나 원문의 P+R 그대로여야 한다(한자·가나가 R 과 다르게 이어지면 불일치)."""
+    for m in _URL.finditer(dst):
+        if _strip_tail(m.group(0)) != p:
+            continue
+        end = m.end() if p == m.group(0) else m.start() + len(p)
+        nxt = _R.match(dst, end)
+        if nxt is None:
+            return True                                       # 뒤가 공백·문장부호·한글·끝 — 경계
+        if any(r and nxt.group(0).startswith(r) for r in rs):
+            return True                                       # 원문의 P+R 그대로
+    return False
+
+
 def _dst_tokens(text: str) -> set:
-    """번역문의 URL·이메일·사건번호를 원문과 같은 순서·같은 정규식으로 토큰째 뽑는다 — 끝자리 덧붙임·도메인·경로 변경은 다른 토큰."""
+    """번역문의 이메일·사건번호를(URL 은 `_url_ok`) 원문과 같은 순서·같은 정규식으로 토큰째 뽑는다 — 끝자리 덧붙임·도메인·경로 변경은 다른 토큰."""
     out = set()
-    for pat, kind, fmt in ((_URL, "url", lambda m: _strip_tail(m.group(0))), (_EMAIL, "email", lambda m: m.group(0)),
+    text = _URL.sub(" ", text)
+    for pat, kind, fmt in ((_EMAIL, "email", lambda m: m.group(0)),
                            (_DATE_JA, None, None), (_CASE, "case", lambda m: m.group(0))):
         if kind:
             out.update((kind, fmt(m).casefold()) for m in pat.finditer(text))
@@ -351,11 +382,14 @@ def verify(src: str, dst: str) -> Check:
     dst_n = _norm(dst)
     dates = _dst_dates(dst_n)
     tokens = _dst_tokens(dst_n)
+    tails = _url_tails(src)
     nums = {m.group(0).replace(",", "") for m in _NUM.finditer(dst_n)}
     missing = []
     for kind, value in facts(src):
         if kind == "date":
             ok = tuple(int(x) for x in value.split("-")) in dates
+        elif kind == "url":
+            ok = _url_ok(value, tails.get(value, {""}), dst_n)
         elif kind == "num":
             ok = value in nums
         else:

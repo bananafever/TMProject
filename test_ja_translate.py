@@ -223,6 +223,24 @@ class TestVerify(Mac):
                     ok.replace("https://example.com/a/b", "https://example.com/a/b/c")):
             self.assertFalse(J.verify(src, bad).ok, bad)
 
+    def test_url_rule_case_port_path_and_japanese_particle(self):
+        P = "https://example.com/CaseA"
+        src = "詳細は %s をご覧ください。" % P
+        self.assertTrue(J.verify(src, "자세한 내용은 %s 를 보세요." % P).ok)
+        for bad in ("https://example.com/casea", P + ":8443", "https://example.com:8443/CaseA", "https://example.com/CaseA/x"):
+            self.assertFalse(J.verify(src, "자세한 내용은 %s 를 보세요." % bad).ok, bad)
+        # 조사: 「URLを」 ↔ 「URL을」 정상, 한자·가나가 R 과 다르게 이어지면 불일치
+        self.assertTrue(J.verify("%sを開く" % P, "%s을 엽니다" % P).ok)
+        self.assertTrue(J.verify("%sを開く" % P, "%sを開く" % P).ok)
+        self.assertTrue(J.verify("%s。" % P, "%s." % P).ok)
+        src2 = "https://example.com/出願を確認"
+        self.assertTrue(J.verify(src2, "https://example.com/出願を確認").ok)
+        self.assertTrue(J.verify(src2, "https://example.com/ 를 확인").ok)
+        self.assertFalse(J.verify(src2, "https://example.com/取消を確認").ok)
+        self.assertFalse(J.verify("https://example.com/a を見る", "https://example.com/a取消").ok)       # 원문엔 없던 한자가 붙음
+        self.assertTrue(J.verify("A %s と %s" % (P, P.replace("CaseA", "casea")), "A %s 와 %s" % (P, P.replace("CaseA", "casea"))).ok)
+        self.assertFalse(J.verify("A %s と %s" % (P, P.replace("CaseA", "casea")), "A %s 와 %s" % (P, P)).ok)     # 대소문자만 다른 두 URL
+
 
 class TestCache(Mac):
     def test_cache_roundtrip_key_changes_with_model_and_prompt_version(self):
@@ -596,6 +614,43 @@ class TestPage(Mac):
         gate["go"] = True
         _wait(lambda: False, 300)
         self.assertEqual(len(calls), 1)                         # 대기 중 첫 요청 뒤 더 나가지 않는다
+        self.assertIsNone(ui._tr)
+
+    def test_hiding_the_main_window_stops_pending_chunks_and_drops_results(self):
+        import time
+        gate, calls = {"go": False}, []
+
+        def ask(eng, system, user, timeout):
+            calls.append(user)
+            for _ in range(400):
+                if gate["go"]:
+                    break
+                time.sleep(0.005)
+            return "번역"
+        import mail_search_page as M
+        host = qtw.QWidget()
+        self.addCleanup(host.close)
+        lay = qtw.QVBoxLayout(host)
+        for p in (patch.object(J, "installed_models", lambda timeout=1.0: ["gemma4:26b-mlx"]), patch.object(J, "ask_text", ask),
+                  patch.dict(os.environ, {"TASKMANAGER_CACHE_HOME": tempfile.mkdtemp()})):
+            p.start()
+            self.addCleanup(p.stop)
+        page = M.MailSearchPage(lambda: FakeMailbox(), translate_model=lambda: "")
+        lay.addWidget(page)
+        host.resize(1200, 700)
+        host.show()
+        _APP.processEvents()
+        self._open(page, "一つ目の段落です。\n\n二つ目の段落です。\n\n三つ目の段落です。\n\n" * 2)
+        ui = page.translate
+        ui.button.click()
+        _wait(lambda: len(calls) >= 1)
+        gen = ui._gen
+        host.hide()                                             # 실제 TM 의 닫기 — 메인 창 숨김
+        _APP.processEvents()
+        self.assertGreater(ui._gen, gen)
+        gate["go"] = True
+        _wait(lambda: False, 300)
+        self.assertEqual(len(calls), 1)
         self.assertIsNone(ui._tr)
 
     def test_translation_window_is_read_only_and_follows_the_view(self):
