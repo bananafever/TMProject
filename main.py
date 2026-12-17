@@ -1602,10 +1602,10 @@ def action_syncer():
     names = calendar_names()
     logged = []
 
-    def sync(row, olds, want, others=(), rec=None, closed=()):
+    def sync(row, olds, want, others=(), rec=None, closed=(), own=None):
         try:
             return deadline_watch.align_action_event(session, names, action_subjects(row["ref"], row.get("stage")),
-                                                     olds, want, others, rec, closed)
+                                                     olds, want, others, rec, closed, *([own] if own else []))
         finally:
             if not logged and getattr(session, "_calendars", None) is not None:     # 첫 호출이 목록을 불러온 뒤 한 번만(새 요청 없음)
                 logged.append(1)

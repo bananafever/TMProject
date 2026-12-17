@@ -51,7 +51,7 @@ _OPEN = ("p.submitted_date IS NULL AND (p.status IS NULL OR p.status NOT IN (%s)
          % ", ".join("'%s'" % s for s in CLOSED_STATUSES))
 _OPEN_STRICT = _OPEN + " AND p.closed_date IS NULL"      # 연장 기한을 쓰는 곳 — 종결 신호를 모두(closed_date 만 적힌 차수도 닫힌 것)
 _ROUND_COLS = ("p.id, r.ref, r.app_no, p.stage, p.round_n, p.due_date, p.due_extended, p.ext_status, "
-               "p.ext_requested_at, p.ext_months, p.issuance_date, p.round_kind, COALESCE(p.due_extended, p.due_date) AS due")
+               "p.ext_requested_at, p.ext_months, p.issuance_date, p.round_kind, p.closed_date, COALESCE(p.due_extended, p.due_date) AS due")
 _EXT_DOC = re.compile(r"\[(지정|법정)기간연장\]")   # 「[지정기간연장]기간 연장신청서·…」 — 「법정기간연장승인서」 는 아니다
 
 
@@ -277,7 +277,7 @@ def load_tasks(conn) -> dict:
     return tasks
 
 
-def align_action_event(session, names: Dict[str, str], subjects: List[str], olds, want, others=(), rec=None, closed=()) -> Tuple[str, str, Optional[Loc]]:
+def align_action_event(session, names: Dict[str, str], subjects: List[str], olds, want, others=(), rec=None, closed=(), own=None) -> Tuple[str, str, Optional[Loc]]:
     """네이버 대응기한 일정을 `want`(캘린더, 날짜) 로 맞춘다 — **일정을 지우지도 새로 만들지도 않는다**: 날짜는 같은 주소에서 고치고
     (PUT + If-Match), 캘린더는 MOVE 한다(둘 다면 날짜 → MOVE 순서, 단계마다 `rec` 갱신).
     names: 논리 캘린더 이름 → 실제 이름. olds: 이 차수의 알려진 이전 위치 [(캘린더, 날짜)]. others: 같은 제목군 다른 열린 차수의 위치.
@@ -285,7 +285,9 @@ def align_action_event(session, names: Dict[str, str], subjects: List[str], olds
     (결과, 글, 맞춘 자리): ok · leftover(맞는 자리에 있으나 옛 자리에도 남음 — 알리기만) · shared(다른 차수와 같은 일정) · moved ·
     missing · ambiguous · conflict · samedate(다른 차수와 같은 자리를 원함) · complete_exists(기록 없이 Complete 에서 발견 — 알리기만) ·
     complete_pending(Complete 에 있으나 할 일은 진행 중 — 알리기만) · changed(기록한 일정이 바뀌어 있음 — 건드리지 않음) ·
-    stale(고치는 사이 바뀜 412 — 쓰지 않음) · target_exists(대상에 이미 있음 — MOVE 하지 않음). 네이버 오류는 NaverError."""
+    stale(고치는 사이 바뀜 412 — 쓰지 않음) · target_exists(대상에 이미 있음 — MOVE 하지 않음). 네이버 오류는 NaverError.
+    own: 일정의 실제 날짜가 이 차수의 알려진 날짜(olds)면 정상 제자리 수정으로 허용하는 규칙의 제한 — {deny: 엄격히 열린 차수가 아니면 True(허용 안 함),
+    files: 다른 열린 차수가 주소로 기록한 {(캘린더, 파일명)} — 그 파일이면 허용 안 함}. 파일명 날짜가 다른 차수의 날짜와 겹쳐도 허용 안 함."""
     others = {p for p in others if p}
     closed = {p for p in closed if p}            # 같은 Ref 닫힌 차수의 자리
 
@@ -299,6 +301,13 @@ def align_action_event(session, names: Dict[str, str], subjects: List[str], olds
     dates = list(dict.fromkeys(d for _c, d in known))
     # Complete 는 이 차수의 기록(synced·silenced)이 그 자리를 가리킬 때만 옛 자리 후보 — 아니면 닫힌 이전 차수의 일정일 수 있다
     own_dates = set(dates) - {d for _c, d in others}      # DB 가 이 차수의 날짜라 말하는 날짜로 미리 고쳐 둔 일정은 사용자가 손댄 게 아니다(다른 차수의 날짜는 제외)
+    own_deny, own_files = bool((own or {}).get("deny")), set((own or {}).get("files") or ())
+    other_days = {d for _c, d in others}
+
+    def own_ok(start, fday, cal, name):
+        """실제 날짜 `start` 가 이 차수의 알려진 날짜라 정상 제자리 수정으로 볼 수 있나 — 엄격히 열린 차수이고, 그 파일(해시 날짜·주소)이 다른 열린 차수의 기록과 겹치지 않을 때만."""
+        return (not own_deny and start in own_dates and fday not in other_days and (cal, name) not in own_files)
+
     full = [(c, d) for c in CALENDARS for d in dates if c != CAL_COMPLETE or (c, d) in known]
     targets = [(cal_t, day_t)] if day_t else [(cal_t, d) for d in dates]
 
@@ -329,7 +338,7 @@ def align_action_event(session, names: Dict[str, str], subjects: List[str], olds
             if text is None:
                 continue
             start = naver_cal.ics_start(text)
-            if naver_cal.ics_summary(text) != sub or start is None or not (start in (pos[1], day_t) or start in own_dates):
+            if naver_cal.ics_summary(text) != sub or start is None or not (start in (pos[1], day_t) or own_ok(start, pos[1], c, name)):
                 mismatch.append((sub, (c, pos[1]), start))
                 continue
             if c != pos[0] and c == CAL_COMPLETE and (c, start) not in known:
@@ -387,7 +396,7 @@ def align_action_event(session, names: Dict[str, str], subjects: List[str], olds
         start = naver_cal.ics_start(text)
         if start is None:
             return "changed", f"기록한 일정({show(cur)})이 종일 일정이 아니어서 날짜를 고치지 않음 — 건드리지 않음", None
-        if start != cur[1] and start != dest[1]:     # 기록한 날짜도 이번에 쓰려던 날짜도 아니다 — 사용자가 손댔다
+        if start != cur[1] and start != dest[1] and not own_ok(start, fday, cur[0], rec["name"]):     # 기록한 날짜도 이번에 쓰려던 날짜도 아니다(이 차수의 알려진 날짜도 아니다) — 사용자가 손댔다
             return "changed", f"기록한 일정({show(cur)})의 날짜가 {start} 로 바뀌어 있음 — 건드리지 않음", None
         if closed_conflict(cur, fday) or closed_conflict((cur[0], start), fday):
             # 어떤 경로로 찾았든 항상 — 기록(파일명) 날짜·본문 날짜 어느 쪽이든 닫힌 차수 자리면 중단
@@ -657,12 +666,20 @@ def sync_calendar(conn, day: date, synced: dict, syncer: Callable, silenced: Opt
         try:
             closed_here = closed_pos.get(_title_group(row))
             args = (row, olds, want, others_of(row))
+            guard = {}
+            if row.get("closed_date"):                       # 종결일만 적힌 차수 — 엄격히 열린 차수가 아니라 미리 고친 날짜를 허용하지 않는다
+                guard["deny"] = True
+            files = {(e.get("cal"), e.get("name")) for o in groups[_title_group(row)] if o is not row
+                     for e in [(res or {}).get(str(o["id"])) or {}] if e.get("cal") and e.get("name")}
+            if files:
+                guard["files"] = files
+            kw = {"own": guard} if guard else {}
             if res is None:                                  # 평상시 경로는 아니지만 같은 판정을 우회하지 않게 닫힌 차수 자리를 넘긴다
-                got = syncer(*args, closed=list(closed_here)) if closed_here else syncer(*args)
+                got = syncer(*args, **({"closed": list(closed_here)} if closed_here else {}), **kw)
             elif not closed_here:
-                got = syncer(*args, entry)
+                got = syncer(*args, entry, **kw)
             else:                                            # 닫힌 차수 자리는 모든 탐색 경로가 한 판정(closed_conflict)으로 쓰도록 넘긴다
-                got = syncer(*args, entry, closed=list(closed_here))
+                got = syncer(*args, entry, closed=list(closed_here), **kw)
             result, text = got[0], got[1]
             found_at = got[2] if len(got) > 2 else None
         except Exception as e:
@@ -1129,12 +1146,11 @@ class Watcher:
         last_ext = max((day for kind, day, _late in runs if kind == "ext"), default=None)
         syncers = []
 
-        def syncer(row, olds, new_day, others=(), rec=None, closed=()):
+        def syncer(row, olds, new_day, others=(), rec=None, closed=(), own=None):
             if not syncers:
                 syncers.append(self.sync_factory())
-            if closed:
-                return syncers[0](row, olds, new_day, others, rec, closed=closed)
-            return syncers[0](row, olds, new_day, others, rec)
+            kw = {**({"closed": closed} if closed else {}), **({"own": own} if own else {})}
+            return syncers[0](row, olds, new_day, others, rec, **kw)
 
         alerts = []
         for kind, day, late in runs:

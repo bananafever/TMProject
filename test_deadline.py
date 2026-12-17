@@ -1581,6 +1581,60 @@ class TestWorkflowCalendars(unittest.TestCase):
         self.assertEqual((cal.moves, cal.xmoves), ([], []))
         self.assertEqual(cal.cals[D], {(SUBJ, date(2027, 1, 16))})
 
+    # ── 12-17 fix2: 미리 고친 일정 허용(own_dates)의 안전 조건 ──
+    H, EXT, INTERNAL2 = date(2026, 12, 17), date(2027, 1, 16), date(2026, 12, 31)
+
+    def _sync2(self, cal, rows, synced=None, res=None):
+        syncer = lambda row, olds, want, others=(), rec=None, closed=(), own=None: dw.align_action_event(
+            cal, NAMES, [SUBJ], olds, want, others, rec, closed, own)
+        return dw.sync_calendar(conn_for(rows, [_task(1, "todo", self.INTERNAL2)]), self.DAY, synced or {}, syncer, {}, None, None,
+                                res if res is not None else {})
+
+    def _case(self, real=None):
+        cal = FakeCal({(SUBJ, self.H)})
+        cal.edit(D, SUBJ, self.H, {"day": real or self.EXT})
+        return cal, _round(1, due_date=self.H, due_extended=self.EXT, ext_status="confirmed")
+
+    def test_pre_edited_event_with_other_open_rounds_recorded_address_is_not_moved(self):
+        """x1 MAJOR 1 — 다른 열린 차수가 이 파일(해시 12-17)을 주소로 기록해 뒀으면 본문 날짜가 우리 날짜여도 옮기지 않는다."""
+        for other_synced in (None, "2026-12-17"):
+            cal, mine = self._case()
+            other = _round(2, round_n=1, due_date=date(2027, 3, 1))
+            res = {"2": {"cal": D, "name": cal.name_for(D, SUBJ, self.H), "fday": "2026-12-17"}}
+            synced = {"2": other_synced} if other_synced else {}
+            self._sync2(cal, [mine, other], synced, res)
+            self.assertEqual((cal.moves, cal.xmoves), ([], []), other_synced)
+            self.assertEqual(cal.cals[D], {(SUBJ, self.EXT)})
+
+    def test_pre_edited_event_of_round_with_only_closed_date_is_not_moved(self):
+        """x1 MAJOR 2 — 제출일·상태는 비었고 closed_date 만 있는 차수는 엄격히 열린 게 아니라 허용하지 않는다."""
+        cal, mine = self._case()
+        mine["closed_date"] = date(2026, 12, 10)
+        self._sync2(cal, [mine])
+        self.assertEqual((cal.moves, cal.xmoves), ([], []))
+        self.assertEqual(cal.cals[D], {(SUBJ, self.EXT)})
+
+    def test_pre_edited_event_with_saved_address_is_fixed_and_moved(self):
+        """x1 MAJOR 3 — res 주소·synced=12-17 이 이미 있어도(apply 경로) 사례가 날짜 고침 + MOVE 로 끝난다."""
+        cal, mine = self._case()
+        res = {"1": {"cal": D, "name": cal.name_for(D, SUBJ, self.H), "fday": "2026-12-17"}}
+        alerts, synced, _q, _c = self._sync2(cal, [mine], {"1": "2026-12-17"}, res)
+        self.assertEqual(cal.cals[R], {(SUBJ, self.INTERNAL2)})
+        self.assertEqual(cal.cals[D], set())
+        self.assertEqual(synced, {"1": f"Response|{self.INTERNAL2}"})
+
+    def test_saved_address_with_unknown_date_or_closed_date_stays_changed(self):
+        for kind in ("unknown", "closed_date", "other_file"):
+            cal, mine = self._case(date(2027, 2, 2) if kind == "unknown" else None)
+            res = {"1": {"cal": D, "name": cal.name_for(D, SUBJ, self.H), "fday": "2026-12-17"}}
+            rows = [mine]
+            if kind == "closed_date":
+                mine["closed_date"] = date(2026, 12, 10)
+            if kind == "other_file":
+                rows.append(_round(2, round_n=1, due_date=date(2026, 12, 17)))        # 다른 열린 차수의 날짜(해시 날짜와 겹침)
+            self._sync2(cal, rows, {"1": "2026-12-17"}, res)
+            self.assertEqual((cal.moves, cal.xmoves), ([], []), kind)
+
     def test_recorded_address_with_changed_summary_or_date_is_left_alone(self):
         for change in ({"subject": "다른 제목"}, {"day": date(2027, 5, 5)}):
             cal = FakeCal({(SUBJ, self.OFFICIAL)})
