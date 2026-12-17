@@ -444,7 +444,9 @@ def align_action_event(session, names: Dict[str, str], subjects: List[str], olds
             return "shared", f"{show(target, subject)} 에 이미 있음 — 다른 차수와 같은 일정이라 건드리지 않음", target
         if target[0] == CAL_COMPLETE and target not in known:     # 기록 없이 Complete 에서 처음 발견 — 이 차수 것인지 알 수 없다
             return "complete_exists", f"{show(target, subject)} 에 이미 있음 — 이 차수 것인지 확인하세요(기록하지 않음)", None
-        stale = [(sub, p) for p in known if p != target and p not in others and not closed_conflict(p, p[1]) for sub in subjects if has(p, sub)]
+        found_file = (names[target[0]], name)     # 방금 찾은 그 파일 — 제자리 날짜 수정으로 파일명이 옛 날짜 해시인 채 새 자리에 있을 수 있다
+        stale = [(sub, p) for p in known if p != target and p not in others and not closed_conflict(p, p[1]) for sub in subjects
+                 if (names[p[0]], session.name_for(names[p[0]], sub, p[1])) != found_file and has(p, sub)]   # 같은 파일을 옛 자리 잔존으로 또 세지 않는다
         remember(target, subject, name, fday)
         if stale:
             return "leftover", (f"{show(target, subject)} 에 있음 · 옛 자리 {', '.join(show(p, sub) for sub, p in stale)} 에도 "

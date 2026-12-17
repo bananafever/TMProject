@@ -608,6 +608,26 @@ class TestSyncCalendar(unittest.TestCase):
         self.assertIn(str(old), alerts[0].text)
         self.assertEqual((synced, silenced), ({"1": "2027-01-20"}, {"1": "2027-01-20"}))
 
+    def test_in_place_edited_single_event_is_not_leftover(self):
+        """12-17 — 사용자가 일정 날짜를 제자리 수정(파일명은 옛 날짜 해시 그대로) → 일정은 하나뿐이라 옛 자리 잔존 알림이 없다."""
+        old, new = date(2026, 12, 5), date(2027, 1, 5)
+        cal = FakeCal({(SUBJ, old)})
+        cal.edit(D, SUBJ, old, {"day": new})
+        alerts, synced, _s = self.run_sync([_round(1, due_date=old, due_extended=new)], cal)
+        self.assertEqual((alerts, cal.deletes, cal.moves, cal.adds), ([], [], [], []))
+        self.assertEqual(synced, {"1": "2027-01-05"})
+
+    def test_separate_file_at_old_place_is_still_leftover(self):
+        """12-17 — 새 자리 일정이 제자리 수정된 파일이어도 옛 자리에 별도 파일(옛 날짜 해시)이 따로 있으면 알린다."""
+        old, new = date(2026, 12, 5), date(2027, 1, 5)
+        cal = FakeCal({(SUBJ, new)})
+        cal.put(D, SUBJ, date(2026, 12, 5))
+        cal.edit(D, SUBJ, new, {"day": new})                                    # 새 자리 파일(새 날짜 해시)은 그대로
+        alerts, _s, _q = self.run_sync([_round(1, due_date=old, due_extended=new)], cal)
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("직접 지우세요", alerts[0].title)
+        self.assertEqual(cal.deletes, [])
+
     def test_leftover_old_that_is_another_rounds_deadline_is_kept(self):
         old, new = date(2026, 12, 20), date(2027, 1, 20)
         r2 = _round(2, round_n=2, due_date=old)                                  # 옛 날짜는 R2 의 기한
