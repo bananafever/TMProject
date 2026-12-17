@@ -85,6 +85,25 @@ class TestEngine(Mac):
         self._models()
         self.assertEqual(J.engine(), (J.Engine("ollama", "gemma4:26b-mlx"), ""))
 
+    def test_remote_marked_or_unsized_models_are_refused_and_nothing_is_posted(self):
+        tags = {"models": [
+            {"name": "gemma4:26b-mlx", "model": "gemma4:26b-mlx", "remote_host": "https://ollama.com:443", "remote_model": "gemma4:26b", "size": 0},
+            {"name": "viaremote:1b", "size": 1234, "digest": "abc", "details": {"remote_host": "https://x.example"}},
+            {"name": "nosize:1b", "digest": "abc"},
+            {"name": "nodigest:1b", "size": 1234},
+            {"name": "zerosize:1b", "size": 0, "digest": "abc"},
+            {"name": "real:1b", "size": 1234, "digest": "abc", "details": {"family": "gemma"}}]}
+
+        def fake(method, url, body=None, timeout=1.0):
+            self.assertEqual((method, url.rsplit("/", 1)[-1]), ("GET", "tags"))      # POST 는 나가지 않는다
+            return tags
+        with patch.object(J, "_ollama_request", fake):
+            self.assertEqual(J.installed_models(), ["real:1b"])
+            for name in ("gemma4:26b-mlx", "viaremote:1b", "nosize:1b", "nodigest:1b", "zerosize:1b"):
+                eng, why = J.resolve_local_only(name)
+                self.assertTrue(eng is None and "없습니다" in why, name)
+            self.assertEqual(J.resolve_local_only("real:1b")[0], J.Engine("ollama", "real:1b"))
+
     def test_engine_refuses_cloud_outside_host_missing_model_and_never_uses_cli(self):
         self._models()
         eng, why = J.engine("gemma4:cloud")
@@ -189,6 +208,20 @@ class TestVerify(Mac):
 
     def test_verify_trailing_punctuation_of_url_is_not_part_of_it(self):
         self.assertTrue(J.verify("詳細は https://example.com/a。", "자세한 내용은 https://example.com/a 를 보세요").ok)
+
+
+    def test_case_email_url_must_match_as_whole_tokens(self):
+        src = "PA-2T1781 の件。a@example.com へ。https://example.com/a/b をご覧ください。"
+        ok = "PA-2T1781 건. a@example.com 로. https://example.com/a/b 를 보세요."
+        self.assertTrue(J.verify(src, ok).ok)
+        self.assertTrue(J.verify(src, ok.replace("를 보세요", "입니다").replace("https://example.com/a/b ", "https://example.com/a/b입니다 ")).ok)
+        for bad in (ok.replace("PA-2T1781", "PA-2T17819"), ok.replace("PA-2T1781", "XPA-2T1781"),
+                    ok.replace("a@example.com", "a@example.com.evil.org"), ok.replace("a@example.com", "xa@example.com"),
+                    ok.replace("a@example.com", "a@example.co"),
+                    ok.replace("https://example.com/a/b", "https://example.com/a/bc"),
+                    ok.replace("https://example.com/a/b", "https://example.com/a"),
+                    ok.replace("https://example.com/a/b", "https://example.com/a/b/c")):
+            self.assertFalse(J.verify(src, bad).ok, bad)
 
 
 class TestCache(Mac):
@@ -504,6 +537,65 @@ class TestPage(Mac):
         self.assertIsNone(ui._tr)
         self.assertFalse(ui.bar.isVisible())
         page._clear_preview()
+        self.assertIsNone(ui._tr)
+
+    def test_late_body_lookup_of_a_does_not_remove_translate_button_of_b(self):
+        import threading
+        gate = threading.Event()
+
+        class Slow(Msg):
+            @property
+            def HTMLBody(self_):
+                gate.wait(3)
+                return self_._h
+
+            @HTMLBody.setter
+            def HTMLBody(self_, v):
+                self_._h = v
+        a = Slow("<p>" + JA2.replace("\n\n", "</p><p>") + "</p>", subject="A")
+        a_done = threading.Event()
+        a.attachment_list = lambda: (a_done.set(), [])[1]
+
+        class SlowAtt(Msg):
+            def attachment_list(self_):
+                a_done.wait(3)                                  # B 의 조회는 A 조회가 끝난 뒤에야 마친다
+                return []
+        b = SlowAtt("<p>" + ("別のメールです。" * 8) + "</p>", subject="B")
+        page = self._page()
+        for i, m in enumerate((a, b)):
+            it = qtw.QTableWidgetItem("x")
+            it.setData(qtc.Qt.UserRole, m)
+            page.table.setRowCount(2)
+            page.table.setItem(i, 0, it)
+        page._select(0)
+        page._select(1)                                         # B 를 골랐다 — A 조회는 아직 끝나지 않았다
+        gate.set()                                              # 이제 A 조회가 늦게 끝난다(B 보다 뒤에 본문을 쓴다)
+        _wait(lambda: page.translate.button.isVisible(), 1500)
+        self.assertTrue(page.translate.button.isVisible())
+        self.assertEqual(page.translate._mail, b)
+
+    def test_closing_the_preview_stops_pending_chunks_and_drops_results(self):
+        gate, calls = {"go": False}, []
+
+        def ask(eng, system, user, timeout):
+            import time
+            calls.append(user)
+            for _ in range(400):
+                if gate["go"]:
+                    break
+                time.sleep(0.005)
+            return "번역"
+        page = self._page(ask=ask)
+        self._open(page, "一つ目の段落です。\n\n二つ目の段落です。\n\n三つ目の段落です。\n\n" * 2)
+        ui = page.translate
+        ui.button.click()
+        _wait(lambda: len(calls) >= 1)
+        gen = ui._gen
+        page.close()                                            # 미리보기 창 자체를 닫는다
+        self.assertGreater(ui._gen, gen)
+        gate["go"] = True
+        _wait(lambda: False, 300)
+        self.assertEqual(len(calls), 1)                         # 대기 중 첫 요청 뒤 더 나가지 않는다
         self.assertIsNone(ui._tr)
 
     def test_translation_window_is_read_only_and_follows_the_view(self):

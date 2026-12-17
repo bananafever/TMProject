@@ -150,6 +150,7 @@ class TranslateUi(qtc.QObject):
         self.progress.connect(self._on_progress)
         self.finished.connect(self._on_finished)
         preview.installEventFilter(self)
+        page.installEventFilter(self)
 
     # ── 메일이 바뀔 때 ──
 
@@ -363,6 +364,8 @@ class TranslateUi(qtc.QObject):
             self.check_label.setText("")
 
     def eventFilter(self, obj, event):
+        if obj in (self.preview, self.page) and event.type() == qtc.QEvent.Close:
+            self.close_view()                    # 미리보기 창을 닫으면 세대도 올려 대기 중 청크 호출을 멈추고 결과를 버린다
         if obj is self.preview and event.type() == qtc.QEvent.Resize and self._tr is not None and self._mode == "side":
             if self.narrow(event.size().width()) != self._narrow_now:
                 self._render()

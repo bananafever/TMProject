@@ -200,14 +200,27 @@ def _ollama_request(method: str, url: str, body: Optional[dict] = None, timeout:
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _is_local_model(m) -> bool:
+    """/api/tags 항목이 이 PC 에 실제로 받아 둔 모델인가 — 이름만으로 승인하지 않는다(Ollama 로컬 API 도 원격 추론을 호출할 수 있다).
+    remote_* 표시가 있거나(최상위·details), 로컬 크기·digest 가 없으면 아니다."""
+    if not isinstance(m, dict):
+        return False
+    details = m.get("details") if isinstance(m.get("details"), dict) else {}
+    for d in (m, details):
+        if any(str(k).lower().startswith("remote") and v for k, v in d.items()):
+            return False
+    size = m.get("size")
+    return bool(m.get("digest")) and isinstance(size, int) and not isinstance(size, bool) and size > 0
+
+
 def installed_models(timeout: float = 1.0) -> Optional[list]:
-    """받아 둔 모델 이름(클라우드 제외). Ollama 에 닿지 않으면 None."""
+    """이 PC 에 실제로 받아 둔 모델 이름(클라우드·원격 표시·크기/digest 없음 제외). Ollama 에 닿지 않으면 None."""
     base = host()
     if not base:
         return None
     try:
         data = _ollama_request("GET", base + "/api/tags", timeout=timeout)
-        names = [m.get("name") or m.get("model") or "" for m in (data.get("models") or [])]
+        names = [m.get("name") or m.get("model") or "" for m in (data.get("models") or []) if _is_local_model(m)]
     except (OSError, ValueError, AttributeError):          # URLError·HTTPError·timeout 은 OSError
         return None
     return [n for n in names if n and not is_cloud(n)]
@@ -269,7 +282,7 @@ _DATE_SEP = re.compile(r"(?<!\d)(\d{4})\s*[.\-/]\s*(\d{1,2})\s*[.\-/]\s*(\d{1,2}
 # 명세의 `[A-Z]{2,4}-?\d{2,}[A-Za-z0-9-]*` 에 「PA-2T9001」·「PJA-2U9003」 꼴(숫자 하나 뒤 글자)을 더했다 — TM 사본도 같게
 _CASE = re.compile(r"(?<![A-Za-z0-9])[A-Z]{2,4}-?(?:\d{2,}|\d[A-Z0-9]{2,})[A-Za-z0-9-]*", re.I)
 _EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
-_URL = re.compile(r"https?://[^\s<>\"'「」『』（）()]+", re.I)
+_URL = re.compile(r"https?://[\x21\x23-\x26\x2a-\x3b\x3d\x3f-\x7e]+", re.I)             # ASCII 만 — 뒤따르는 한글·일본어 조사까지 URL 로 먹지 않게
 _NUM = re.compile(r"\d+(?:[.,]\d+)*")
 
 
@@ -311,6 +324,17 @@ def facts(src: str) -> List[Tuple[str, str]]:
     return uniq
 
 
+def _dst_tokens(text: str) -> set:
+    """번역문의 URL·이메일·사건번호를 원문과 같은 순서·같은 정규식으로 토큰째 뽑는다 — 끝자리 덧붙임·도메인·경로 변경은 다른 토큰."""
+    out = set()
+    for pat, kind, fmt in ((_URL, "url", lambda m: _strip_tail(m.group(0))), (_EMAIL, "email", lambda m: m.group(0)),
+                           (_DATE_JA, None, None), (_CASE, "case", lambda m: m.group(0))):
+        if kind:
+            out.update((kind, fmt(m).casefold()) for m in pat.finditer(text))
+        text = pat.sub(" ", text)
+    return out
+
+
 def _dst_dates(text: str) -> set:
     found = set()
     for pat in (_DATE_JA, _DATE_KO, _DATE_SEP):
@@ -325,8 +349,8 @@ _LABEL = {"date": "날짜", "num": "숫자", "case": "사건번호", "email": "�
 def verify(src: str, dst: str) -> Check:
     """원문의 숫자·날짜·사건번호·이메일·URL 이 번역문에 모두 있는가. 날짜는 「2027年1月20日」 = 「2027년 1월 20일」·「2027. 1. 20.」·「2027-01-20」."""
     dst_n = _norm(dst)
-    low = dst_n.casefold()
     dates = _dst_dates(dst_n)
+    tokens = _dst_tokens(dst_n)
     nums = {m.group(0).replace(",", "") for m in _NUM.finditer(dst_n)}
     missing = []
     for kind, value in facts(src):
@@ -335,7 +359,7 @@ def verify(src: str, dst: str) -> Check:
         elif kind == "num":
             ok = value in nums
         else:
-            ok = value.casefold() in low
+            ok = (kind, value.casefold()) in tokens             # 부분 문자열이 아니라 토큰 전체 일치
         if not ok:
             missing.append("%s %s" % (_LABEL[kind], value))
     return Check(not missing, missing)

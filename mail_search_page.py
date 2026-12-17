@@ -136,7 +136,7 @@ class MailSearchPage(qtw.QWidget):
         self.get_mailbox = get_mailbox
         self._translate_model = translate_model
         self.translate = None                           # 일본어 번역 화면 — 맥에서만 만든다(Windows 는 없음)
-        self._plain = (None, "")
+        self._plain = {}                       # id(메일) → 번역용 본문 — 조회마다 따로(늦게 끝난 A 조회가 B 것을 덮지 않게)
         self._busy = False
         self._folders_loaded = False
         self._current = None
@@ -521,7 +521,7 @@ class MailSearchPage(qtw.QWidget):
         self._current, self._attachments = message, None
         if self.translate is not None:
             self.translate.on_select()
-            self._plain = (None, "")
+            self._plain = {}
         stamp = message.ReceivedTime
         received = f"{stamp:%Y-%m-%d} ({'월화수목금토일'[stamp.weekday()]}) {stamp:%H:%M}" if stamp else ""
         path = self.get_mailbox().folder_path(message.parent_folder_id)
@@ -551,7 +551,9 @@ class MailSearchPage(qtw.QWidget):
                 html = message.HTMLBody
                 body = html or message.Body
                 if self.translate is not None:
-                    self._plain = (message, translation_text(html) if html else body)     # 번역용 본문(HTML→글)
+                    plain = translation_text(html) if html else body                  # 번역용 본문(HTML→글)
+                    if message is self._current:                                       # 늦게 끝난 다른 메일 조회는 버린다
+                        self._plain[id(message)] = plain
                 attachments = message.attachment_list()
                 self.preview_ready.emit(message, body if html else "<pre style='white-space:pre-wrap'>"
                                         + escape(body) + "</pre>", attachments)
@@ -575,8 +577,8 @@ class MailSearchPage(qtw.QWidget):
             self.pv_files.setText("")
             self.pv_files.setVisible(False)
         self._set_buttons(True)
-        if self.translate is not None and self._plain[0] is message:
-            self.translate.offer(message, self._plain[1])
+        if self.translate is not None and id(message) in self._plain:
+            self.translate.offer(message, self._plain.pop(id(message)))
 
     # ── 저장 ──
 
