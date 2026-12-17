@@ -1553,6 +1553,34 @@ class TestWorkflowCalendars(unittest.TestCase):
         self.assertIn("가려는 자리에 이미 일정이 있음", alerts[0].title)
         self.assertEqual(synced, {"1": self.INTERNAL.isoformat()})
 
+    def _pre_edited(self, real, other_rows=()):
+        """해시 날짜 12-17 인 일정을 사용자가 네이버에서 실제 날짜 `real` 로 미리 고쳐 둔 상태 — DB 는 due_date 12-17·due_extended 01-16, 목표 Response 12-31."""
+        h, ext, internal = date(2026, 12, 17), date(2027, 1, 16), date(2026, 12, 31)
+        cal = FakeCal({(SUBJ, h)})
+        cal.edit(D, SUBJ, h, {"day": real})
+        rows = [_round(1, due_date=h, due_extended=ext, ext_status="confirmed"), *other_rows]
+        out = self.run_sync(cal, rows=rows, tasks=[_task(1, "todo", internal)], synced={"1": h.isoformat()})
+        return cal, out, internal
+
+    def test_event_pre_edited_to_db_date_is_fixed_and_moved(self):
+        """12-17 — 실제 날짜가 DB 의 이 차수 날짜(due_extended)면 사용자가 손댄 게 아니라 정상 제자리 수정 → 목표일로 고치고 Response 로 MOVE."""
+        cal, (alerts, synced, _q, _c), internal = self._pre_edited(date(2027, 1, 16))
+        self.assertEqual(cal.cals[R], {(SUBJ, internal)})
+        self.assertEqual(cal.cals[D], set())
+        self.assertIn("Response 로 옮김", alerts[0].title)
+
+    def test_event_pre_edited_to_unknown_date_stays_changed(self):
+        cal, (alerts, _s, _q, _c), _i = self._pre_edited(date(2027, 2, 2))
+        self.assertEqual((cal.moves, cal.xmoves), ([], []))
+        self.assertTrue(any("건드리지 않음" in a.title or "건드리지 않음" in a.text for a in alerts))
+
+    def test_event_pre_edited_to_other_rounds_date_is_not_allowed(self):
+        """같은 제목군 다른 열린 차수의 날짜(01-16)와 같으면 허용하지 않는다."""
+        other = _round(2, round_n=1, due_date=date(2027, 1, 16))
+        cal, (alerts, _s, _q, _c), _i = self._pre_edited(date(2027, 1, 16), other_rows=[other])
+        self.assertEqual((cal.moves, cal.xmoves), ([], []))
+        self.assertEqual(cal.cals[D], {(SUBJ, date(2027, 1, 16))})
+
     def test_recorded_address_with_changed_summary_or_date_is_left_alone(self):
         for change in ({"subject": "다른 제목"}, {"day": date(2027, 5, 5)}):
             cal = FakeCal({(SUBJ, self.OFFICIAL)})

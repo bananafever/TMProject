@@ -298,6 +298,7 @@ def align_action_event(session, names: Dict[str, str], subjects: List[str], olds
     known = [p for p in dict.fromkeys(olds) if p]
     dates = list(dict.fromkeys(d for _c, d in known))
     # Complete 는 이 차수의 기록(synced·silenced)이 그 자리를 가리킬 때만 옛 자리 후보 — 아니면 닫힌 이전 차수의 일정일 수 있다
+    own_dates = set(dates) - {d for _c, d in others}      # DB 가 이 차수의 날짜라 말하는 날짜로 미리 고쳐 둔 일정은 사용자가 손댄 게 아니다(다른 차수의 날짜는 제외)
     full = [(c, d) for c in CALENDARS for d in dates if c != CAL_COMPLETE or (c, d) in known]
     targets = [(cal_t, day_t)] if day_t else [(cal_t, d) for d in dates]
 
@@ -328,7 +329,7 @@ def align_action_event(session, names: Dict[str, str], subjects: List[str], olds
             if text is None:
                 continue
             start = naver_cal.ics_start(text)
-            if naver_cal.ics_summary(text) != sub or start is None or start not in (pos[1], day_t):
+            if naver_cal.ics_summary(text) != sub or start is None or not (start in (pos[1], day_t) or start in own_dates):
                 mismatch.append((sub, (c, pos[1]), start))
                 continue
             if c != pos[0] and c == CAL_COMPLETE and (c, start) not in known:
