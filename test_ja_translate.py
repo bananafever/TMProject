@@ -276,7 +276,8 @@ class TestVerify(Mac):
     def test_url_tail_is_decided_by_unicode_category_not_by_ranges(self):
         """5차: P 뒤 꼬리 글자 = ASCII·공백·문장부호/기호·한글이 아닌 모든 글자(가나 확장 U+31F0·보충면 U+20BB7 포함)."""
         self.assertTrue(J._is_tail_char("\u31f0") and J._is_tail_char("\U00020bb7") and J._is_tail_char("を") and J._is_tail_char("出"))
-        self.assertFalse(any(J._is_tail_char(c) for c in ("a", " ", "。", ".", "을", "ㄱ", "\u1100", "」", "→", "", "\n")))
+        self.assertFalse(any(J._is_tail_char(c) for c in ("a", " ", "。", ".", "을", "ㄱ", "\u1100", "」", "", "\n")))
+        self.assertTrue(J._is_tail_char("→") and J._is_tail_char("＋") and J._is_tail_char("("))           # 6차: 닫는 부호 목록 밖은 전부 꼬리
         src = "https://example.invalid/doc を参照"
         for tail in ("\u31f0", "\U00020bb7", "出", "\u3400"):                           # 원문 R 없음 + 번역문에 새로 붙음 → 불일치
             self.assertFalse(J.verify(src, "https://example.invalid/doc%s 참조" % tail).ok, hex(ord(tail)))
@@ -288,6 +289,21 @@ class TestVerify(Mac):
             c = J.verify(r_src, dst)
             self.assertTrue(c.ok and c.notes == [J.URL_NOTE], dst)
         self.assertEqual(len(J.facts("https://a.example/CaseA と https://a.example/casea")), 2)      # URL 은 대소문자 구분
+
+    def test_url_chars_are_defined_once_and_every_one_continues_the_url(self):
+        """6차: P 바로 뒤에 URL 글자(+ $ ; ~ % @ …)가 이어지면 경로가 바뀐 것 — 수집 글자 집합과 경계 검사가 같은 정의를 쓴다."""
+        src = "資料 https://example.invalid/doc を参照"
+        for cont in ("+edit", ";x", "$x", "~x", "%20", "@x", "=1", "&a", "*", "#f", "?q", "/x", "-x", "_x", "!x", ",x", ":8080", ".x", "[1]"):
+            self.assertFalse(J.verify(src, "자료 https://example.invalid/doc%s 참조" % cont).ok, cont)
+        self.assertFalse(J.verify(src, "자료 https://example.invalid/doc＋edit 참조").ok)               # 전각 ＋ 도 NFKC 로 같다
+        for ok_after in ("", ".", ",", ";", ":", "!", "?", ")", "}", ">", "'", '"', "。", "、", "）", "」", " 를", "을"):
+            self.assertTrue(J.verify(src, "자료 https://example.invalid/doc%s" % ok_after).ok, ok_after)
+        for ch in "+$;~%@=&*#?/-_!,:.[]":                                                  # 수집 집합의 모든 글자가 경계 검사에서도 이어짐으로 본다
+            self.assertFalse(J.verify("https://x.example/a", "https://x.example/a%sz" % ch).ok, ch)
+        for tail in ("(x)", "→x", "＜x"):                                                    # 닫는 부호 목록 밖은 꼬리 R — R 없던 원문이면 불일치
+            self.assertFalse(J.verify("https://x.example/a 참조", "https://x.example/a%s" % tail).ok, tail)
+        c = J.verify("https://x.example/aを参照", "https://x.example/a(x)")                 # 원문에 R 이 있으면 노랑
+        self.assertTrue(c.ok and c.notes == [J.URL_NOTE])
 
 
 class TestCache(Mac):

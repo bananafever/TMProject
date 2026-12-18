@@ -282,15 +282,20 @@ _DATE_SEP = re.compile(r"(?<!\d)(\d{4})\s*[.\-/]\s*(\d{1,2})\s*[.\-/]\s*(\d{1,2}
 # 명세의 `[A-Z]{2,4}-?\d{2,}[A-Za-z0-9-]*` 에 「PA-2T9001」·「PJA-2U9003」 꼴(숫자 하나 뒤 글자)을 더했다 — TM 사본도 같게
 _CASE = re.compile(r"(?<![A-Za-z0-9])[A-Z]{2,4}-?(?:\d{2,}|\d[A-Z0-9]{2,})[A-Za-z0-9-]*", re.I)
 _EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
-_URL_P = re.compile(r"https?://[A-Za-z0-9\-._~:/?#@!$&*+,;=%\[\]]+", re.I)      # URL 의 ASCII 연속 P
+# URL 글자 집합은 여기 한 곳에서만 정의한다 — 수집(`_URL_P`)과 뒤 경계 검사(`_url_in`)가 둘 다 이것을 쓴다. TM 과 같아야 한다(바꾸면 양쪽).
+_URL_CHARS = r"A-Za-z0-9\-._~:/?#@!$&*+,;=%\[\]"
+_URL_P = re.compile(r"https?://[" + _URL_CHARS + r"]+", re.I)            # URL 의 ASCII 연속 P
+_URL_RUN = re.compile(r"[" + _URL_CHARS + r"]*")
+_URL_END = ".,;:!?"                                                       # 문장 끝 부호 — URL 글자지만 P 뒤에 홀로 오면 URL 이 아니다
+# P 바로 뒤에 올 수 있는 닫는 부호(닫힌 목록 — `]` 는 URL 글자(IPv6)라 뺐다). 공백·줄끝·한글(조사)도 허용. 이 밖의 글자가 바로 붙으면 꼬리 R 이다.
+_URL_CLOSE = _URL_END + ")}>'\"、。，．）」』】〉》”’！？；："
 
 
 def _is_tail_char(ch: str) -> bool:
-    """P 바로 뒤 「꼬리 글자」 — ASCII 도, 공백도, 문장부호·기호(P*·S*·Z*·C*)도, 한글도 아닌 모든 글자(가나·한자·확장 한자·가나 확장·
-    보충면 한자·기타 문자). 문자 범위 목록이 아니라 유니코드 범주로 가른다. TM 과 같아야 한다(바꾸면 양쪽)."""
-    if ch == "" or ord(ch) < 128 or ch.isspace():
-        return False
-    if unicodedata.category(ch)[0] in "PSZC":
+    """P 바로 뒤 「꼬리 글자」 R — 공백·줄끝·URL 글자(이어지는 것)·닫는 부호 목록(`_URL_CLOSE`)·한글(음절·자모)이 **아닌 모든 글자**
+    (가나·한자·확장 한자·가나 확장·보충면 한자·전각 기호·여는 괄호·기타). 문자 범위 목록이 아니라 닫힌 허용 목록과 한글 블록 제외로 가른다.
+    TM 과 같아야 한다(바꾸면 양쪽)."""
+    if ch == "" or ch.isspace() or ch in _URL_CLOSE or (ord(ch) < 128 and re.match("[" + _URL_CHARS + "]", ch)):
         return False
     o = ord(ch)
     return not (0xAC00 <= o <= 0xD7A3 or 0x1100 <= o <= 0x11FF or 0x3130 <= o <= 0x318F
@@ -299,7 +304,7 @@ def _is_tail_char(ch: str) -> bool:
 
 def _split_url(value: str) -> Tuple[str, str]:
     """원문 URL 값 → (P, R). R = P 바로 뒤에 붙은 꼬리 글자들(없으면 빈 글자)."""
-    i = next((k for k, c in enumerate(value) if ord(c) >= 128), len(value))
+    i = len(_URL_RUN.match(value).group(0))
     return value[:i], value[i:]
 
 
@@ -382,7 +387,6 @@ def _token_in(value: str, text: str) -> bool:
     return re.search(_B_BEFORE + re.escape(value) + _B_AFTER, text, re.I) is not None
 
 
-_U_AFTER = r"(?![A-Za-z0-9_\-@/%?=&#~]|\.[A-Za-z0-9]|:[0-9])"        # P 뒤가 ASCII URL 문자로 이어지지 않는 경계
 URL_NOTE = "URL 뒤에 붙은 일본어는 자동 확인 불가 — 원문과 직접 대조"
 
 
@@ -391,8 +395,12 @@ def _url_in(value: str, text: str) -> bool:
     ASCII URL 문자로 이어지지 않는 경계로 그대로 있어야 한다(없으면 불일치). P 에 가나·한자 R 이 바로 붙어 있었는지는 여기서 보지
     않는다 — 경로인지 조사인지 구분할 수 없으므로 `verify` 가 일치·불일치 대신 주의(`URL_NOTE`)로 알린다."""
     p, r = _split_url(value)
-    for m in re.finditer(_B_BEFORE + re.escape(p) + _U_AFTER, text):
-        if r or not _is_tail_char(text[m.end():m.end() + 1]):      # 원문에 꼬리가 없었으면 번역문 P 뒤에 꼬리 글자가 새로 붙으면 안 된다
+    for m in re.finditer(_B_BEFORE + re.escape(p), text):
+        e = m.end()
+        run = _URL_RUN.match(text, e).group(0)
+        if run.strip(_URL_END):                                   # URL 글자로 이어진다(+ $ ; ~ % @ … 전부) — 경로가 바뀐 것
+            continue
+        if r or not _is_tail_char(text[e + len(run):e + len(run) + 1]):   # 원문에 꼬리가 없었으면 P 뒤에 새 꼬리 글자가 붙으면 안 된다
             return True
     return False
 
