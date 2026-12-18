@@ -260,6 +260,35 @@ class TestVerify(Mac):
         c = J.verify("https://example.invalid/docを参照", "https://example.invalid/doc出願 참조")               # R 이 있었던 경우 — 노란 주의
         self.assertTrue(c.ok and c.notes == [J.URL_NOTE])
 
+    def test_verify_requires_whole_tokens_for_case_email_url(self):
+        src = "PA-2T9001 の件。連絡先 info@firm.example 、 https://kipris.example/doc/12 をご確認ください。"
+        ok = "PA-2T9001 건. 연락처 info@firm.example , https://kipris.example/doc/12 를 확인하십시오."
+        self.assertTrue(J.verify(src, ok).ok)
+        self.assertEqual(J.verify(src, ok.replace("PA-2T9001", "PA-2T90011")).missing, ["사건번호 PA-2T9001"])
+        self.assertFalse(J.verify(src, ok.replace("PA-2T9001", "XPA-2T9001")).ok)
+        self.assertFalse(J.verify(src, ok.replace("info@firm.example", "info@firm.example.au")).ok)
+        self.assertFalse(J.verify(src, ok.replace("info@firm.example", "xinfo@firm.example")).ok)
+        self.assertFalse(J.verify(src, ok.replace("/doc/12", "/doc/123")).ok)
+        self.assertFalse(J.verify(src, ok.replace("/doc/12 ", "/doc/12/edit ")).ok)
+        self.assertTrue(J.verify(src, ok.replace("확인하십시오.", "확인하십시오. PA-2T9001의 건.")).ok)
+        self.assertTrue(J.verify("PA-2T9001。", "PA-2T9001.").ok)
+
+    def test_url_tail_is_decided_by_unicode_category_not_by_ranges(self):
+        """5차: P 뒤 꼬리 글자 = ASCII·공백·문장부호/기호·한글이 아닌 모든 글자(가나 확장 U+31F0·보충면 U+20BB7 포함)."""
+        self.assertTrue(J._is_tail_char("\u31f0") and J._is_tail_char("\U00020bb7") and J._is_tail_char("を") and J._is_tail_char("出"))
+        self.assertFalse(any(J._is_tail_char(c) for c in ("a", " ", "。", ".", "을", "ㄱ", "\u1100", "」", "→", "", "\n")))
+        src = "https://example.invalid/doc を参照"
+        for tail in ("\u31f0", "\U00020bb7", "出", "\u3400"):                           # 원문 R 없음 + 번역문에 새로 붙음 → 불일치
+            self.assertFalse(J.verify(src, "https://example.invalid/doc%s 참조" % tail).ok, hex(ord(tail)))
+        self.assertTrue(J.verify(src, "https://example.invalid/doc 를 참조").ok and J.verify(src, "https://example.invalid/doc을 참조").ok)
+        self.assertTrue(J.verify(src, "https://example.invalid/doc。참조").ok and J.verify(src, "https://example.invalid/doc, 참조").ok)
+        r_src = "https://example.invalid/doc\U00020bb7を参照"                              # 원문 R 이 𠮷 — 삭제·변경은 노란 주의
+        self.assertEqual(J.facts(r_src), [("url", "https://example.invalid/doc\U00020bb7を参照")])
+        for dst in ("https://example.invalid/doc 참조", "https://example.invalid/doc出 참조", "https://example.invalid/doc\U00020bb7 참조"):
+            c = J.verify(r_src, dst)
+            self.assertTrue(c.ok and c.notes == [J.URL_NOTE], dst)
+        self.assertEqual(len(J.facts("https://a.example/CaseA と https://a.example/casea")), 2)      # URL 은 대소문자 구분
+
 
 class TestCache(Mac):
     def test_cache_roundtrip_key_changes_with_model_and_prompt_version(self):

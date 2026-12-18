@@ -282,9 +282,41 @@ _DATE_SEP = re.compile(r"(?<!\d)(\d{4})\s*[.\-/]\s*(\d{1,2})\s*[.\-/]\s*(\d{1,2}
 # 명세의 `[A-Z]{2,4}-?\d{2,}[A-Za-z0-9-]*` 에 「PA-2T9001」·「PJA-2U9003」 꼴(숫자 하나 뒤 글자)을 더했다 — TM 사본도 같게
 _CASE = re.compile(r"(?<![A-Za-z0-9])[A-Z]{2,4}-?(?:\d{2,}|\d[A-Z0-9]{2,})[A-Za-z0-9-]*", re.I)
 _EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
-_CJK = "\u3040-\u30ff\u3400-\u9fff"                    # 가나·한자
-_URL = re.compile(r"https?://[A-Za-z0-9\-._~:/?#@!$&*+,;=%\[\]]+[" + _CJK + r"]*", re.I)
-_URL_PR = re.compile(r"(.*?)([%s]*)$" % _CJK, re.S)
+_URL_P = re.compile(r"https?://[A-Za-z0-9\-._~:/?#@!$&*+,;=%\[\]]+", re.I)      # URL 의 ASCII 연속 P
+
+
+def _is_tail_char(ch: str) -> bool:
+    """P 바로 뒤 「꼬리 글자」 — ASCII 도, 공백도, 문장부호·기호(P*·S*·Z*·C*)도, 한글도 아닌 모든 글자(가나·한자·확장 한자·가나 확장·
+    보충면 한자·기타 문자). 문자 범위 목록이 아니라 유니코드 범주로 가른다. TM 과 같아야 한다(바꾸면 양쪽)."""
+    if ch == "" or ord(ch) < 128 or ch.isspace():
+        return False
+    if unicodedata.category(ch)[0] in "PSZC":
+        return False
+    o = ord(ch)
+    return not (0xAC00 <= o <= 0xD7A3 or 0x1100 <= o <= 0x11FF or 0x3130 <= o <= 0x318F
+                or 0xA960 <= o <= 0xA97F or 0xD7B0 <= o <= 0xD7FF)
+
+
+def _split_url(value: str) -> Tuple[str, str]:
+    """원문 URL 값 → (P, R). R = P 바로 뒤에 붙은 꼬리 글자들(없으면 빈 글자)."""
+    i = next((k for k, c in enumerate(value) if ord(c) >= 128), len(value))
+    return value[:i], value[i:]
+
+
+def _urls(text: str) -> Tuple[List[str], str]:
+    """원문에서 URL 값(P 또는 P+R)을 뽑고, 그 자리를 공백으로 지운 글을 함께 돌려준다."""
+    out: List[str] = []
+    parts: List[str] = []
+    pos = 0
+    for m in _URL_P.finditer(text):
+        e = m.end()
+        while e < len(text) and _is_tail_char(text[e]):
+            e += 1
+        out.append(text[m.start():e] if e > m.end() else _strip_tail(m.group(0)))
+        parts += [text[pos:m.start()], " "]
+        pos = e
+    parts.append(text[pos:])
+    return out, "".join(parts)
 _NUM = re.compile(r"\d+(?:[.,]\d+)*")
 
 
@@ -300,8 +332,7 @@ def _norm(text: str) -> str:
 
 
 def _strip_tail(url: str) -> str:
-    p, r = _URL_PR.match(url).groups()                       # 뒤에 가나·한자가 붙었으면(조사인지 경로인지 모른다) 그대로 둔다
-    return url if r else p.rstrip(".,;:!?")
+    return url.rstrip(".,;:!?")
 
 
 def facts(src: str) -> List[Tuple[str, str]]:
@@ -314,7 +345,8 @@ def facts(src: str) -> List[Tuple[str, str]]:
         for m in pattern.finditer(text):
             out.append((kind, fmt(m)))
         text = pattern.sub(" ", text)
-    take(_URL, "url", lambda m: _strip_tail(m.group(0)))
+    urls, text = _urls(text)
+    out.extend(("url", u) for u in urls)
     take(_EMAIL, "email", lambda m: m.group(0))
     take(_DATE_JA, "date", lambda m: "%d-%d-%d" % tuple(int(g) for g in m.groups()))
     take(_CASE, "case", lambda m: m.group(0))
@@ -322,8 +354,9 @@ def facts(src: str) -> List[Tuple[str, str]]:
         out.append(("num", m.group(0).replace(",", "")))
     seen, uniq = set(), []
     for k, v in out:                                        # 같은 값은 한 번만 — 있고 없고만 본다
-        if (k, v.casefold()) not in seen:
-            seen.add((k, v.casefold()))
+        key = (k, v if k == "url" else v.casefold())         # URL 은 대소문자 구분
+        if key not in seen:
+            seen.add(key)
             uniq.append((k, v))
     return uniq
 
@@ -350,7 +383,6 @@ def _token_in(value: str, text: str) -> bool:
 
 
 _U_AFTER = r"(?![A-Za-z0-9_\-@/%?=&#~]|\.[A-Za-z0-9]|:[0-9])"        # P 뒤가 ASCII URL 문자로 이어지지 않는 경계
-_U_AFTER_NO_CJK = _U_AFTER[:-1] + r"|[" + _CJK + r"])"                  # 원문에 일본어 꼬리가 없었으면 번역문 P 뒤에 가나·한자가 새로 붙어도 불일치
 URL_NOTE = "URL 뒤에 붙은 일본어는 자동 확인 불가 — 원문과 직접 대조"
 
 
@@ -358,8 +390,11 @@ def _url_in(value: str, text: str) -> bool:
     """URL 규칙(3값 판정, TM 과 같아야 한다 — 바꾸면 양쪽): 원문 URL 의 ASCII 연속 P(포트·대소문자 포함, 대소문자 구분)가 번역문에
     ASCII URL 문자로 이어지지 않는 경계로 그대로 있어야 한다(없으면 불일치). P 에 가나·한자 R 이 바로 붙어 있었는지는 여기서 보지
     않는다 — 경로인지 조사인지 구분할 수 없으므로 `verify` 가 일치·불일치 대신 주의(`URL_NOTE`)로 알린다."""
-    p, r = _URL_PR.match(value).groups()
-    return re.search(_B_BEFORE + re.escape(p) + (_U_AFTER if r else _U_AFTER_NO_CJK), text) is not None
+    p, r = _split_url(value)
+    for m in re.finditer(_B_BEFORE + re.escape(p) + _U_AFTER, text):
+        if r or not _is_tail_char(text[m.end():m.end() + 1]):      # 원문에 꼬리가 없었으면 번역문 P 뒤에 꼬리 글자가 새로 붙으면 안 된다
+            return True
+    return False
 
 
 def verify(src: str, dst: str) -> Check:
@@ -380,7 +415,7 @@ def verify(src: str, dst: str) -> Check:
             ok = _token_in(value, dst_n)                    # 사건번호·이메일·URL — 부분 문자열이 아니라 토큰 전체(앞뒤 경계)
         if not ok:
             missing.append("%s %s" % (_LABEL[kind], value))
-        elif kind == "url" and _URL_PR.match(value).group(2) and URL_NOTE not in notes:
+        elif kind == "url" and _split_url(value)[1] and URL_NOTE not in notes:
             notes.append(URL_NOTE)                          # 일본어가 바로 붙은 URL — 맞다고도 틀리다고도 하지 않는다
     return Check(not missing, missing, notes)
 
