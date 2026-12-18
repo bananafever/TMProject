@@ -248,6 +248,18 @@ class TestVerify(Mac):
         self.assertFalse(J.verify("https://kipris.example/出願", "참조").ok)               # P 사라짐
         self.assertEqual(J.URL_NOTE, "URL 뒤에 붙은 일본어는 자동 확인 불가 — 원문과 직접 대조")
 
+    def test_url_without_japanese_tail_must_not_gain_one_in_translation(self):
+        """4차: 원문 URL 에 R 이 없는데 번역문 P 뒤에 가나·한자가 새로 붙으면 불일치(빨강). R 이 있었으면 기존대로 주의."""
+        src = "https://example.invalid/doc を参照"
+        self.assertFalse(J.verify(src, "https://example.invalid/doc出願 참조").ok)
+        self.assertFalse(J.verify(src, "https://example.invalid/docを 참조").ok)
+        c = J.verify(src, "https://example.invalid/doc 를 참조")
+        self.assertTrue(c.ok and c.notes == [])
+        self.assertTrue(J.verify("https://example.invalid/doc。", "https://example.invalid/doc。").ok)
+        self.assertTrue(J.verify("https://example.invalid/doc。", "https://example.invalid/doc을 참조").ok)       # 한글 조사는 경계
+        c = J.verify("https://example.invalid/docを参照", "https://example.invalid/doc出願 참조")               # R 이 있었던 경우 — 노란 주의
+        self.assertTrue(c.ok and c.notes == [J.URL_NOTE])
+
 
 class TestCache(Mac):
     def test_cache_roundtrip_key_changes_with_model_and_prompt_version(self):

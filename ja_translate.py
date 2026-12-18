@@ -350,6 +350,7 @@ def _token_in(value: str, text: str) -> bool:
 
 
 _U_AFTER = r"(?![A-Za-z0-9_\-@/%?=&#~]|\.[A-Za-z0-9]|:[0-9])"        # P 뒤가 ASCII URL 문자로 이어지지 않는 경계
+_U_AFTER_NO_CJK = _U_AFTER[:-1] + r"|[" + _CJK + r"])"                  # 원문에 일본어 꼬리가 없었으면 번역문 P 뒤에 가나·한자가 새로 붙어도 불일치
 URL_NOTE = "URL 뒤에 붙은 일본어는 자동 확인 불가 — 원문과 직접 대조"
 
 
@@ -357,8 +358,8 @@ def _url_in(value: str, text: str) -> bool:
     """URL 규칙(3값 판정, TM 과 같아야 한다 — 바꾸면 양쪽): 원문 URL 의 ASCII 연속 P(포트·대소문자 포함, 대소문자 구분)가 번역문에
     ASCII URL 문자로 이어지지 않는 경계로 그대로 있어야 한다(없으면 불일치). P 에 가나·한자 R 이 바로 붙어 있었는지는 여기서 보지
     않는다 — 경로인지 조사인지 구분할 수 없으므로 `verify` 가 일치·불일치 대신 주의(`URL_NOTE`)로 알린다."""
-    p, _r = _URL_PR.match(value).groups()
-    return re.search(_B_BEFORE + re.escape(p) + _U_AFTER, text) is not None
+    p, r = _URL_PR.match(value).groups()
+    return re.search(_B_BEFORE + re.escape(p) + (_U_AFTER if r else _U_AFTER_NO_CJK), text) is not None
 
 
 def verify(src: str, dst: str) -> Check:
