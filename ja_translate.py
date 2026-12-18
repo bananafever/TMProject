@@ -280,11 +280,11 @@ _DATE_JA = re.compile(r"(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日")
 _DATE_KO = re.compile(r"(\d{4})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일")
 _DATE_SEP = re.compile(r"(?<!\d)(\d{4})\s*[.\-/]\s*(\d{1,2})\s*[.\-/]\s*(\d{1,2})(?!\d)")
 # 명세의 `[A-Z]{2,4}-?\d{2,}[A-Za-z0-9-]*` 에 「PA-2T9001」·「PJA-2U9003」 꼴(숫자 하나 뒤 글자)을 더했다 — TM 사본도 같게
-_CASE = re.compile(r"(?<![A-Za-z0-9])[A-Z]{2,4}-?(?:\d{2,}|\d[A-Z0-9]{2,})[A-Za-z0-9-]*", re.I)
-_EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+_CASE = re.compile(r"(?<![A-Za-z0-9])[A-Z]{2,4}-?(?:\d{2,}|\d[A-Z0-9]{2,})[A-Za-z0-9-]*", re.I | re.A)         # re.A — 유니코드 대소문자 접힘(ı İ ſ K)이 [A-Z] 에 끼지 않게
+_EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", re.A)
 # URL 글자 집합은 여기 한 곳에서만 정의한다 — 수집(`_URL_P`)과 뒤 경계 검사(`_url_in`)가 둘 다 이것을 쓴다. TM 과 같아야 한다(바꾸면 양쪽).
 _URL_CHARS = r"A-Za-z0-9\-._~:/?#@!$&*+,;=%\[\]"
-_URL_P = re.compile(r"https?://[" + _URL_CHARS + r"]+", re.I)            # URL 의 ASCII 연속 P
+_URL_P = re.compile(r"https?://[" + _URL_CHARS + r"]+", re.I | re.A)    # URL 의 ASCII 연속 P (re.A — 접힘 글자가 끼지 않게; scheme 의 대소문자만 무시)
 _URL_RUN = re.compile(r"[" + _URL_CHARS + r"]*")
 _URL_END = ".,;:!?"                                                       # 문장 끝 부호 — URL 글자지만 P 뒤에 홀로 오면 URL 이 아니다
 # P 바로 뒤에 올 수 있는 닫는 부호(닫힌 목록 — `]` 는 URL 글자(IPv6)라 뺐다). 공백·줄끝·한글(조사)도 허용. 이 밖의 글자가 바로 붙으면 꼬리 R 이다.
@@ -336,6 +336,11 @@ def _norm(text: str) -> str:
     return unicodedata.normalize("NFKC", text or "")        # 전각 숫자·영문·기호 → 반각
 
 
+def _ascii_lower(text: str) -> str:
+    """ASCII 글자만 소문자로 — casefold·lower 는 ı İ ſ K 같은 글자를 ASCII 와 같게 접어 서로 다른 값을 하나로 합친다."""
+    return re.sub(r"[A-Z]", lambda m: m.group(0).lower(), text)
+
+
 def _strip_tail(url: str) -> str:
     return url.rstrip(".,;:!?")
 
@@ -359,7 +364,7 @@ def facts(src: str) -> List[Tuple[str, str]]:
         out.append(("num", m.group(0).replace(",", "")))
     seen, uniq = set(), []
     for k, v in out:                                        # 같은 값은 한 번만 — 있고 없고만 본다
-        key = (k, v if k == "url" else v.casefold())         # URL 은 대소문자 구분
+        key = (k, v if k == "url" else _ascii_lower(v))      # URL 은 대소문자 구분
         if key not in seen:
             seen.add(key)
             uniq.append((k, v))
@@ -384,7 +389,7 @@ _B_AFTER = r"(?![A-Za-z0-9_\-@/%?=&#~]|\.[A-Za-z0-9])"
 def _token_in(value: str, text: str) -> bool:
     """`value` 가 `text` 안에 한 토큰으로 있는가 — 끝자리 덧붙임(PA-2T90011)·이메일 도메인·URL 경로 바뀜을 불일치로 본다.
     TM 의 같은 규칙 사본과 같아야 한다(바꾸면 양쪽)."""
-    return re.search(_B_BEFORE + re.escape(value) + _B_AFTER, text, re.I) is not None
+    return re.search(_B_BEFORE + re.escape(value) + _B_AFTER, text, re.I | re.A) is not None
 
 
 URL_NOTE = "URL 뒤에 붙은 일본어는 자동 확인 불가 — 원문과 직접 대조"
@@ -408,7 +413,6 @@ def _url_in(value: str, text: str) -> bool:
 def verify(src: str, dst: str) -> Check:
     """원문의 숫자·날짜·사건번호·이메일·URL 이 번역문에 모두 있는가. 날짜는 「2027年1月20日」 = 「2027년 1월 20일」·「2027. 1. 20.」·「2027-01-20」."""
     dst_n = _norm(dst)
-    low = dst_n.casefold()
     dates = _dst_dates(dst_n)
     nums = {m.group(0).replace(",", "") for m in _NUM.finditer(dst_n)}
     missing, notes = [], []

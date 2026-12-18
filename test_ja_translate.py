@@ -3,6 +3,7 @@
 규칙·시험 입력은 ChekPat tests/test_ja_translate.py(원본 커밋 e3b21eb3)와 같다 — 바꾸면 양쪽."""
 
 import json
+import unicodedata
 import os
 import sys
 import tempfile
@@ -304,6 +305,29 @@ class TestVerify(Mac):
             self.assertFalse(J.verify("https://x.example/a 참조", "https://x.example/a%s" % tail).ok, tail)
         c = J.verify("https://x.example/aを参照", "https://x.example/a(x)")                 # 원문에 R 이 있으면 노랑
         self.assertTrue(c.ok and c.notes == [J.URL_NOTE])
+
+    def test_every_url_mail_case_regex_sees_the_same_ascii_set_no_unicode_case_folding(self):
+        """7차: re.I 가 [A-Za-z] 에 ı İ ſ K(켈빈) 같은 접힘 글자를 끼워 수집과 경계 판정이 어긋나던 것 — 모두 ASCII 집합만 본다."""
+        for ch in ("ı", "İ", "ſ", "\u212a"):
+            expect = unicodedata.normalize("NFKC", ch)
+            ref = expect if expect.isascii() else "é"
+            for src, dst in (("https://x.example/doc を", "https://x.example/doc%s123"),
+                             ("https://x.example/doc%s123 を", "https://x.example/doc 를"),
+                             ("https://x.example/doc%s123", "https://x.example/doc"),
+                             ("https://x.example/doc", "https://x.example/doc%s123"),
+                             ("메일 a@x.example", "메일 a@x.example%s"),
+                             ("사건 PA-2T9001", "사건 PA-2T9001%s")):
+                def run(c):
+                    s_ = src % c if "%s" in src else src
+                    d_ = dst % c if "%s" in dst else dst
+                    v = J.verify(s_, d_)
+                    return v.ok, v.notes, [k for k, _ in J.facts(s_)]
+                got, want = run(ch), run(ref)
+                self.assertEqual(got, want, (hex(ord(ch)), src, dst))
+        for ch in ("ı", "İ"):
+            self.assertEqual([(k, v.replace(ch, "é")) for k, v in J.facts("https://x.example/doc%s123" % ch)], J.facts("https://x.example/docé123"))
+            self.assertEqual([(k, v.replace(ch, "é")) for k, v in J.facts("PA-2T9001%s" % ch)], J.facts("PA-2T9001é"))
+        self.assertTrue(J.facts("a@x.example I") != [] and len(J.facts("PA-2T9001 pa-2t9001")) == 1)
 
 
 class TestCache(Mac):
