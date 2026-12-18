@@ -37,10 +37,14 @@ class TranslateWindow(qtw.QWidget):
         self.band = qtw.QLabel(BAND)
         self.band.setStyleSheet("color:#92400E;background:#FEF3C7;border-radius:6px;padding:4px 8px;")
         self.check = qtw.QLabel("")
+        self.warn = qtw.QLabel("")                       # 노란 주의 줄(trwarn) — 단정할 수 없는 것
+        self.warn.setStyleSheet("color:#7A5200;background:#FBF0D3;border-radius:4px;padding:1px 6px;")
+        self.warn.setVisible(False)
         self.view = qtw.QTextBrowser()
         self.view.setReadOnly(True)
         lay.addWidget(self.band)
         lay.addWidget(self.check)
+        lay.addWidget(self.warn)
         lay.addWidget(self.view, 1)
         geo = self._settings.value("geometry")
         if geo:
@@ -126,6 +130,12 @@ class TranslateUi(qtc.QObject):
         row2.addWidget(self.stack_btn)
         row2.addWidget(self.window_btn)
         bl.addLayout(row2)
+        self.warn_label = qtw.QLabel("")                # 노란 주의 줄(trwarn) — URL 뒤에 붙은 일본어처럼 단정할 수 없는 것
+        self.warn_label.setObjectName("trwarn")
+        self.warn_label.setStyleSheet("color:#7A5200;background:#FBF0D3;border-radius:4px;padding:1px 6px;")
+        self.warn_label.setWordWrap(True)
+        self.warn_label.setVisible(False)
+        bl.addWidget(self.warn_label)
         self.band_label = qtw.QLabel(BAND)
         self.band_label.setStyleSheet("color:#92400E;background:#FEF3C7;border-radius:6px;padding:3px 8px;")
         self.band_label.setWordWrap(True)
@@ -229,6 +239,7 @@ class TranslateUi(qtc.QObject):
         self._tr = None
         self._mode = None
         self.bar.setVisible(False)
+        self.warn_label.setVisible(False)
         self.view.setVisible(False)
         self.body.setVisible(True)
         self._restore_list()
@@ -237,6 +248,7 @@ class TranslateUi(qtc.QObject):
         if self._window is not None:
             self._window.view.setHtml("<p style='color:#94A3B8'>번역한 메일이 없습니다 — 메일에서 「한국어 번역」을 누르세요.</p>")
             self._window.check.setText("")
+            self._window.warn.setVisible(False)
 
     def _on_progress(self, gen, result, total):
         if gen != self._gen or self._tr is None:
@@ -339,6 +351,8 @@ class TranslateUi(qtc.QObject):
             self._window.view.setHtml(self.view_html("side", self.narrow(self._window.view.width())))
             self._window.check.setText(self.check_label.text())
             self._window.check.setStyleSheet(self.check_label.styleSheet())
+            self._window.warn.setText(self.warn_label.text())
+            self._window.warn.setVisible(bool(self.warn_label.text()))
 
     def _refresh_status(self):
         tr = self._tr
@@ -353,6 +367,13 @@ class TranslateUi(qtc.QObject):
             state = "번역 중 · 문단 %d / %d" % (min(n + 1, total), total)
         self.progress_label.setText(state)
         missing = [m for r in tr["results"] if r.check for m in r.check.missing]
+        notes = []
+        for r in tr["results"]:
+            for n_ in (r.check.notes if r.check else []):
+                if n_ not in notes:
+                    notes.append(n_)
+        self.warn_label.setText(" · ".join(notes))
+        self.warn_label.setVisible(bool(notes))
         if tr["error"]:
             self.check_label.setText("번역하지 못했습니다 — %s" % tr["error"])
             self.check_label.setStyleSheet("color:#B91C1C;")

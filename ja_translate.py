@@ -282,7 +282,9 @@ _DATE_SEP = re.compile(r"(?<!\d)(\d{4})\s*[.\-/]\s*(\d{1,2})\s*[.\-/]\s*(\d{1,2}
 # 명세의 `[A-Z]{2,4}-?\d{2,}[A-Za-z0-9-]*` 에 「PA-2T9001」·「PJA-2U9003」 꼴(숫자 하나 뒤 글자)을 더했다 — TM 사본도 같게
 _CASE = re.compile(r"(?<![A-Za-z0-9])[A-Z]{2,4}-?(?:\d{2,}|\d[A-Z0-9]{2,})[A-Za-z0-9-]*", re.I)
 _EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
-_URL = re.compile(r"https?://[\x21\x23-\x26\x2a-\x3b\x3d\x3f-\x7e]+", re.I)             # ASCII 만 — 뒤따르는 한글·일본어 조사까지 URL 로 먹지 않게
+_CJK = "\u3040-\u30ff\u3400-\u9fff"                    # 가나·한자
+_URL = re.compile(r"https?://[A-Za-z0-9\-._~:/?#@!$&*+,;=%\[\]]+[" + _CJK + r"]*", re.I)
+_URL_PR = re.compile(r"(.*?)([%s]*)$" % _CJK, re.S)
 _NUM = re.compile(r"\d+(?:[.,]\d+)*")
 
 
@@ -290,6 +292,7 @@ _NUM = re.compile(r"\d+(?:[.,]\d+)*")
 class Check:
     ok: bool
     missing: List[str] = field(default_factory=list)    # 「날짜 2027-1-20」·「숫자 150」·「사건번호 PA-2T9001」·「이메일 …」·「URL …」
+    notes: List[str] = field(default_factory=list)      # 일치·불일치로 단정할 수 없는 것(노란 줄) — URL 뒤에 바로 붙은 일본어
 
 
 def _norm(text: str) -> str:
@@ -297,7 +300,8 @@ def _norm(text: str) -> str:
 
 
 def _strip_tail(url: str) -> str:
-    return url.rstrip("。、.,;:!?)」』")
+    p, r = _URL_PR.match(url).groups()                       # 뒤에 가나·한자가 붙었으면(조사인지 경로인지 모른다) 그대로 둔다
+    return url if r else p.rstrip(".,;:!?")
 
 
 def facts(src: str) -> List[Tuple[str, str]]:
@@ -318,52 +322,10 @@ def facts(src: str) -> List[Tuple[str, str]]:
         out.append(("num", m.group(0).replace(",", "")))
     seen, uniq = set(), []
     for k, v in out:                                        # 같은 값은 한 번만 — 있고 없고만 본다
-        key = (k, v if k == "url" else v.casefold())             # URL 은 대소문자를 구분한다
-        if key not in seen:
-            seen.add(key)
+        if (k, v.casefold()) not in seen:
+            seen.add((k, v.casefold()))
             uniq.append((k, v))
     return uniq
-
-
-_HAN_KANA = "\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f"
-_R = re.compile("[%s]+" % _HAN_KANA)
-
-
-def _url_tails(src: str) -> dict:
-    """원문 URL(P) → 그 바로 뒤에 붙은 한자·가나 연속(R) 집합. R 이 있으면 「경로의 일부」인지 「일본어 조사」인지 알 수 없다."""
-    text = _norm(src)
-    out: dict = {}
-    for m in _URL.finditer(text):
-        p = _strip_tail(m.group(0))
-        r = _R.match(text, m.end())
-        out.setdefault(p, set()).add(r.group(0) if r and p == m.group(0) else "")
-    return out
-
-
-def _url_ok(p: str, rs: set, dst: str) -> bool:
-    """번역문에 P 가 그대로(대소문자·포트 포함) 있고, 그 뒤가 경계이거나 원문의 P+R 그대로여야 한다(한자·가나가 R 과 다르게 이어지면 불일치)."""
-    for m in _URL.finditer(dst):
-        if _strip_tail(m.group(0)) != p:
-            continue
-        end = m.end() if p == m.group(0) else m.start() + len(p)
-        nxt = _R.match(dst, end)
-        if nxt is None:
-            return True                                       # 뒤가 공백·문장부호·한글·끝 — 경계
-        if any(r and nxt.group(0).startswith(r) for r in rs):
-            return True                                       # 원문의 P+R 그대로
-    return False
-
-
-def _dst_tokens(text: str) -> set:
-    """번역문의 이메일·사건번호를(URL 은 `_url_ok`) 원문과 같은 순서·같은 정규식으로 토큰째 뽑는다 — 끝자리 덧붙임·도메인·경로 변경은 다른 토큰."""
-    out = set()
-    text = _URL.sub(" ", text)
-    for pat, kind, fmt in ((_EMAIL, "email", lambda m: m.group(0)),
-                           (_DATE_JA, None, None), (_CASE, "case", lambda m: m.group(0))):
-        if kind:
-            out.update((kind, fmt(m).casefold()) for m in pat.finditer(text))
-        text = pat.sub(" ", text)
-    return out
 
 
 def _dst_dates(text: str) -> set:
@@ -377,26 +339,49 @@ def _dst_dates(text: str) -> set:
 _LABEL = {"date": "날짜", "num": "숫자", "case": "사건번호", "email": "이메일", "url": "URL"}
 
 
+_B_BEFORE = r"(?<![A-Za-z0-9_@./\-])"
+_B_AFTER = r"(?![A-Za-z0-9_\-@/%?=&#~]|\.[A-Za-z0-9])"
+
+
+def _token_in(value: str, text: str) -> bool:
+    """`value` 가 `text` 안에 한 토큰으로 있는가 — 끝자리 덧붙임(PA-2T90011)·이메일 도메인·URL 경로 바뀜을 불일치로 본다.
+    TM 의 같은 규칙 사본과 같아야 한다(바꾸면 양쪽)."""
+    return re.search(_B_BEFORE + re.escape(value) + _B_AFTER, text, re.I) is not None
+
+
+_U_AFTER = r"(?![A-Za-z0-9_\-@/%?=&#~]|\.[A-Za-z0-9]|:[0-9])"        # P 뒤가 ASCII URL 문자로 이어지지 않는 경계
+URL_NOTE = "URL 뒤에 붙은 일본어는 자동 확인 불가 — 원문과 직접 대조"
+
+
+def _url_in(value: str, text: str) -> bool:
+    """URL 규칙(3값 판정, TM 과 같아야 한다 — 바꾸면 양쪽): 원문 URL 의 ASCII 연속 P(포트·대소문자 포함, 대소문자 구분)가 번역문에
+    ASCII URL 문자로 이어지지 않는 경계로 그대로 있어야 한다(없으면 불일치). P 에 가나·한자 R 이 바로 붙어 있었는지는 여기서 보지
+    않는다 — 경로인지 조사인지 구분할 수 없으므로 `verify` 가 일치·불일치 대신 주의(`URL_NOTE`)로 알린다."""
+    p, _r = _URL_PR.match(value).groups()
+    return re.search(_B_BEFORE + re.escape(p) + _U_AFTER, text) is not None
+
+
 def verify(src: str, dst: str) -> Check:
     """원문의 숫자·날짜·사건번호·이메일·URL 이 번역문에 모두 있는가. 날짜는 「2027年1月20日」 = 「2027년 1월 20일」·「2027. 1. 20.」·「2027-01-20」."""
     dst_n = _norm(dst)
+    low = dst_n.casefold()
     dates = _dst_dates(dst_n)
-    tokens = _dst_tokens(dst_n)
-    tails = _url_tails(src)
     nums = {m.group(0).replace(",", "") for m in _NUM.finditer(dst_n)}
-    missing = []
+    missing, notes = [], []
     for kind, value in facts(src):
         if kind == "date":
             ok = tuple(int(x) for x in value.split("-")) in dates
-        elif kind == "url":
-            ok = _url_ok(value, tails.get(value, {""}), dst_n)
         elif kind == "num":
             ok = value in nums
+        elif kind == "url":
+            ok = _url_in(value, dst_n)
         else:
-            ok = (kind, value.casefold()) in tokens             # 부분 문자열이 아니라 토큰 전체 일치
+            ok = _token_in(value, dst_n)                    # 사건번호·이메일·URL — 부분 문자열이 아니라 토큰 전체(앞뒤 경계)
         if not ok:
             missing.append("%s %s" % (_LABEL[kind], value))
-    return Check(not missing, missing)
+        elif kind == "url" and _URL_PR.match(value).group(2) and URL_NOTE not in notes:
+            notes.append(URL_NOTE)                          # 일본어가 바로 붙은 URL — 맞다고도 틀리다고도 하지 않는다
+    return Check(not missing, missing, notes)
 
 
 # ── 로컬 캐시(번역문은 DB·NAS 에 두지 않는다) ──

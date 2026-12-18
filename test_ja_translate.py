@@ -223,23 +223,30 @@ class TestVerify(Mac):
                     ok.replace("https://example.com/a/b", "https://example.com/a/b/c")):
             self.assertFalse(J.verify(src, bad).ok, bad)
 
-    def test_url_rule_case_port_path_and_japanese_particle(self):
-        P = "https://example.com/CaseA"
-        src = "詳細は %s をご覧ください。" % P
-        self.assertTrue(J.verify(src, "자세한 내용은 %s 를 보세요." % P).ok)
-        for bad in ("https://example.com/casea", P + ":8443", "https://example.com:8443/CaseA", "https://example.com/CaseA/x"):
-            self.assertFalse(J.verify(src, "자세한 내용은 %s 를 보세요." % bad).ok, bad)
-        # 조사: 「URLを」 ↔ 「URL을」 정상, 한자·가나가 R 과 다르게 이어지면 불일치
-        self.assertTrue(J.verify("%sを開く" % P, "%s을 엽니다" % P).ok)
-        self.assertTrue(J.verify("%sを開く" % P, "%sを開く" % P).ok)
-        self.assertTrue(J.verify("%s。" % P, "%s." % P).ok)
-        src2 = "https://example.com/出願を確認"
-        self.assertTrue(J.verify(src2, "https://example.com/出願を確認").ok)
-        self.assertTrue(J.verify(src2, "https://example.com/ 를 확인").ok)
-        self.assertFalse(J.verify(src2, "https://example.com/取消を確認").ok)
-        self.assertFalse(J.verify("https://example.com/a を見る", "https://example.com/a取消").ok)       # 원문엔 없던 한자가 붙음
-        self.assertTrue(J.verify("A %s と %s" % (P, P.replace("CaseA", "casea")), "A %s 와 %s" % (P, P.replace("CaseA", "casea"))).ok)
-        self.assertFalse(J.verify("A %s と %s" % (P, P.replace("CaseA", "casea")), "A %s 와 %s" % (P, P)).ok)     # 대소문자만 다른 두 URL
+    def test_verify_url_three_valued_rule(self):
+        """3차 URL 규칙(c1 과 같음): ASCII 연속 P 가 경계로 그대로 있어야 일치. 바로 붙은 일본어 R 이 있으면 단정하지 않고 주의(notes)."""
+        src = "詳細は https://kipris.example/CaseA をご覧ください。"
+        ok = "자세한 내용은 https://kipris.example/CaseA 를 보십시오."
+        c = J.verify(src, ok)
+        self.assertTrue(c.ok and c.notes == [])                                           # R 없음 — 완전 일치
+        self.assertFalse(J.verify(src, ok.replace("/CaseA", "/casea")).ok)                # 대소문자
+        self.assertFalse(J.verify(src, ok.replace("CaseA ", "CaseA:8443 ")).ok)           # 포트 덧붙임
+        self.assertFalse(J.verify(src, ok.replace("CaseA ", "CaseAB ")).ok)               # ASCII 경로 끝자리
+        self.assertFalse(J.verify(src, ok.replace("CaseA ", "CaseA/x ")).ok)
+        self.assertFalse(J.verify(src, "자세한 내용은 링크를 보십시오.").ok)                 # P 사라짐
+        self.assertFalse(J.verify("https://kipris.example:8443/a を", "https://kipris.example/a 를").ok)   # 포트 빠짐
+        self.assertTrue(J.verify("URLは https://kipris.example/doc。", "URL 은 https://kipris.example/doc.").ok)
+        self.assertEqual(J.verify("URLは https://kipris.example/doc。", "URL 은 https://kipris.example/doc.").notes, [])
+        self.assertTrue(J.verify("URL: https://kipris.example/doc.", "URL: https://kipris.example/doc.").ok)
+        # R(바로 붙은 가나·한자) 가 있는 URL — 정상 번역·R 삭제·R 확장 모두 불일치 아님, 「확인 불가」 주의
+        src_r = "https://kipris.example/docを確認してください"
+        for dst in ("https://kipris.example/doc을 확인해 주십시오", "https://kipris.example/doc 를 확인", "https://kipris.example/doc",
+                    "https://kipris.example/doc확인", "https://kipris.example/docを"):
+            c = J.verify(src_r, dst)
+            self.assertTrue(c.ok and c.notes == [J.URL_NOTE], dst)
+        self.assertFalse(J.verify(src_r, "https://kipris.example/doX을 확인").ok)         # P 가 다르면 여전히 불일치
+        self.assertFalse(J.verify("https://kipris.example/出願", "참조").ok)               # P 사라짐
+        self.assertEqual(J.URL_NOTE, "URL 뒤에 붙은 일본어는 자동 확인 불가 — 원문과 직접 대조")
 
 
 class TestCache(Mac):
@@ -652,6 +659,20 @@ class TestPage(Mac):
         _wait(lambda: False, 300)
         self.assertEqual(len(calls), 1)
         self.assertIsNone(ui._tr)
+
+    def test_url_note_is_shown_as_a_yellow_line_and_in_the_window(self):
+        mapping = {"https://kipris.example/docを確認してください": "https://kipris.example/doc을 확인해 주십시오"}
+        page = self._page(ask=_fake_ask([], mapping))
+        self._open(page, "お世話になっております。いつもありがとうございます。よろしくお願いいたします。\n\nhttps://kipris.example/docを確認してください")
+        ui = self._translate(page)
+        self.assertEqual(ui.warn_label.text(), J.URL_NOTE)
+        self.assertTrue(ui.warn_label.isVisibleTo(ui.bar))
+        self.assertEqual(ui.warn_label.objectName(), "trwarn")
+        self.assertEqual(ui.check_label.text(), "✓ 날짜·숫자 일치")
+        ui.open_window()
+        self.assertEqual(ui._window.warn.text(), J.URL_NOTE)
+        ui.close_view()
+        self.assertFalse(ui.warn_label.isVisibleTo(ui.bar))
 
     def test_translation_window_is_read_only_and_follows_the_view(self):
         s = qtc.QSettings(tempfile.mkdtemp() + "/w.ini", qtc.QSettings.IniFormat)
